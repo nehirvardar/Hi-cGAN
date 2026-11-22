@@ -167,6 +167,7 @@ class TestPhase2RnaDiffusionClean(unittest.TestCase):
             featureSet="representative",
             usePairFeatures=True,
             filterEmptyWindows=True,
+            includeIndicators=True,
         )
         dc.loadData(
             windowSize=64,
@@ -181,6 +182,7 @@ class TestPhase2RnaDiffusionClean(unittest.TestCase):
             featureSet="representative",
             usePairFeatures=True,
             filterEmptyWindows=True,
+            includeIndicators=True,
         )
         self.assertGreater(dc.getNumberSamples(), 0)
         sample = dc.getSampleData(0)

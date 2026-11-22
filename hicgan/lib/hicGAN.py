@@ -1,3 +1,4 @@
+import inspect
 import tensorflow as tf
 from tensorflow.keras.layers import Conv2D, Conv1D, BatchNormalization, LeakyReLU, Conv2DTranspose, Dropout, ReLU, Flatten, Dense
 from tensorflow.keras.layers import GroupNormalization
@@ -1224,3 +1225,25 @@ class CustomReshapeLayer(tf.keras.layers.Layer):
 
     def get_config(self):
         return {"matsize": self.matsize}
+
+
+def create_model(model_type: str = "diffusion", **kwargs):
+    """
+    Unified model factory returning either Phase 1 Pix2Pix cGAN (`HiCCGAN`)
+    or Phase 2 Conditional DDPM/DDIM Diffusion (`HiCGAN`).
+    """
+    mtype = str(model_type or "diffusion").strip().lower()
+    if mtype in ("cgan", "gan", "pix2pix"):
+        from .model_cgan import HiCCGAN
+
+        params = dict(kwargs)
+        if "learning_rate_generator" not in params and "learning_rate" in params:
+            params["learning_rate_generator"] = params.pop("learning_rate")
+        valid_keys = set(inspect.signature(HiCCGAN.__init__).parameters.keys()) - {"self"}
+        filtered = {k: v for k, v in params.items() if k in valid_keys}
+        return HiCCGAN(**filtered)
+    if mtype in ("diffusion", "ddpm", "ddim"):
+        valid_keys = set(inspect.signature(HiCGAN.__init__).parameters.keys()) - {"self"}
+        filtered = {k: v for k, v in kwargs.items() if k in valid_keys}
+        return HiCGAN(**filtered)
+    raise ValueError(f"Unsupported model_type: {model_type!r}. Choose 'cgan' or 'diffusion'.")

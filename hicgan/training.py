@@ -27,6 +27,30 @@ import pickle
 log = logging.getLogger(__name__)
 
 
+CGAN_LOSS_PRESETS = {
+    "current": {
+        "lossWeightPixel": 100.0,
+        "lossTypePixel": "L1",
+        "foregroundLossWeight": 10.0,
+        "underpredBoost": 1.5,
+        "bgL1Weight": 0.0,
+    },
+    "paper": {
+        "lossWeightPixel": 100.0,
+        "lossTypePixel": "L1",
+        "foregroundLossWeight": 0.0,
+        "underpredBoost": 1.0,
+        "bgL1Weight": 0.0,
+    },
+    "balanced": {
+        "lossWeightPixel": 100.0,
+        "lossTypePixel": "L1",
+        "foregroundLossWeight": 2.5,
+        "underpredBoost": 1.0,
+        "bgL1Weight": 0.5,
+    },
+}
+
 DIFFUSION_LOSS_PRESETS = {
     "current": {
         "lossWeightPixel": 1.0,
@@ -56,8 +80,19 @@ DIFFUSION_LOSS_PRESETS = {
 
 
 def resolve_loss_mode_params(args):
-    """Resolve effective Diffusion loss weights from --lossMode and any explicit CLI overrides."""
+    """Resolve effective cGAN or Diffusion loss weights from --lossMode and any explicit CLI overrides."""
+    model_type = str(getattr(args, "modelType", "diffusion") or "diffusion").strip().lower()
     mode = getattr(args, "lossMode", None) or "current"
+    if model_type in ("cgan", "gan", "pix2pix"):
+        preset = CGAN_LOSS_PRESETS[mode]
+        return {
+            "lossMode": mode,
+            "lossWeightPixel": float(preset["lossWeightPixel"] if args.lossWeightPixel is None else args.lossWeightPixel),
+            "lossTypePixel": str(preset["lossTypePixel"] if getattr(args, "lossTypePixel", None) is None else args.lossTypePixel),
+            "foregroundLossWeight": float(preset["foregroundLossWeight"] if args.foregroundLossWeight is None else args.foregroundLossWeight),
+            "underpredBoost": float(preset["underpredBoost"] if getattr(args, "underpredBoost", None) is None else args.underpredBoost),
+            "bgL1Weight": float(preset["bgL1Weight"] if args.bgL1Weight is None else args.bgL1Weight),
+        }
     preset = DIFFUSION_LOSS_PRESETS[mode]
     return {
         "lossMode": mode,
@@ -72,6 +107,12 @@ def resolve_loss_mode_params(args):
 
 def parse_arguments(args=None):
     parser = argparse.ArgumentParser()
+    parser.add_argument("--modelType", "-mt", required=False,
+                        type=str, choices=["cgan", "diffusion"], default="diffusion",
+                        help="Model family to train: 'cgan' (Phase 1 Pix2Pix cGAN) or 'diffusion' (Phase 2 Conditional DDPM/DDIM, default).")
+    parser.add_argument("--species", required=False,
+                        type=str, default=None,
+                        help="Optional species tag recorded into hicgan_metadata.pkl (e.g. 'human' or 'mouse').")
     parser.add_argument("--dataDir", "-d", required=False,
                         default=None, type=str,
                         help="Directory containing per-chromosome .npz target matrices (e.g. hicgan/data/rna_gt). "
@@ -101,20 +142,29 @@ def parse_arguments(args=None):
     parser.add_argument("--inputMode", "-im", required=False,
                         type=str, choices=["bigwig", "feature_pack", "random2d"], default=None,
                         help="Input feature mode: 'bigwig' (1D chromatin BigWig tracks + cnn_embedding), "
-                             "'feature_pack' (bin_features.xlsx + optional 2D pair_features.xlsx from feature_paketi), or "
+                             "'feature_pack' (bin_features.tsv.gz/.xlsx + optional 2D pair_features from feature_pack), or "
                              "'random2d' (direct 2D symmetric random matrix input, bypassing cnn_embedding). "
                              "Auto-detected from -tcp when omitted.")
     parser.add_argument("--featureSet", "-fset", required=False,
                         type=str, default="representative",
                         help="Feature subset preset or comma-separated sheet/column names when --inputMode is 'feature_pack': "
-                             "'representative' (default, 24 non-redundant cols + 3 indicators), 'direct', 'tier1_2', "
-                             "'gm12878', 'hela', or 'all' (all 80 cols + 3 indicators).")
+                             "'core_shared' (cross-species Tier 1-2 core excluding HeLa/m6A/total_rna_seq), "
+                             "'representative' (default), 'direct', 'tier1_2', 'gm12878', 'hela', 'all', or comma-separated column/sheet names.")
+    parser.add_argument("--includeIndicators", dest="includeIndicators",
+                        action="store_true", default=False,
+                        help="Include binary missingness/presence indicator channels in feature_pack mode (default: False).")
+    parser.add_argument("--noIndicators", dest="includeIndicators",
+                        action="store_false",
+                        help="Exclude binary indicator channels in feature_pack mode (default).")
+    parser.add_argument("--excludeFeatures", required=False,
+                        type=str, default=None,
+                        help="Comma-separated feature column or sheet names to exclude from the selected --featureSet.")
     parser.add_argument("--usePairFeatures", "-upf", dest="usePairFeatures",
                         action="store_true", default=True,
-                        help="Include 2D kmer7_revcomp_cosine from pair_features.xlsx when --inputMode is 'feature_pack' (default: True).")
+                        help="Include 2D kmer7_revcomp_cosine from pair_features when --inputMode is 'feature_pack' (default: True).")
     parser.add_argument("--noPairFeatures", "-npf", dest="usePairFeatures",
                         action="store_false",
-                        help="Disable 2D pair_features.xlsx channel when --inputMode is 'feature_pack' (1D bin_features only).")
+                        help="Disable 2D pair_features channel when --inputMode is 'feature_pack' (1D bin_features only).")
     parser.add_argument("--windowMode", "-wm", required=False,
                         type=str, choices=["diagonal", "grid"], default="grid",
                         help="Windowing mode: 'diagonal' (sliding windows along main diagonal [i:i+W, i:i+W]) or "
@@ -214,7 +264,31 @@ def parse_arguments(args=None):
                         required=False,
                         type=float,
                         default=2e-5,
-                        help="Learning rate for Adam optimizer of Diffusion Denoiser (default: 2e-5).")
+                        help="Learning rate for Adam optimizer of Generator / Diffusion Denoiser (default: 2e-5).")
+    parser.add_argument("--learningRateDiscriminator", "-lrd", required=False,
+                        type=float,
+                        default=1e-6,
+                        help="Learning rate for cGAN Discriminator Adam optimizer (default: 1e-6).")
+    parser.add_argument("--lossWeightDiscriminator", "-lwd", required=False,
+                        type=float,
+                        default=0.5,
+                        help="Loss weight for cGAN Discriminator (default: 0.5).")
+    parser.add_argument("--lossWeightAdversarial", "-lwa", required=False,
+                        type=float,
+                        default=1.0,
+                        help="Adversarial loss weight in cGAN Generator (default: 1.0).")
+    parser.add_argument("--lossWeightTV", "-lwtv", required=False,
+                        type=float,
+                        default=1e-10,
+                        help="Total variation loss weight in cGAN Generator (default: 1e-10).")
+    parser.add_argument("--lossTypePixel", "-ltp", required=False,
+                        type=str, choices=["L1", "L2"],
+                        default=None,
+                        help="Pixel reconstruction loss type in cGAN (defaults to --lossMode preset: L1).")
+    parser.add_argument("--underpredBoost", "-upb", required=False,
+                        type=float,
+                        default=None,
+                        help="Under-prediction multiplier for active contacts in cGAN loss (defaults to --lossMode preset).")
     parser.add_argument("--beta1", "-b1", required=False,
                         type=float,
                         default=0.5,
@@ -341,7 +415,8 @@ def parse_arguments(args=None):
 
 def create_container(chrom, matrix, chromatinpath, binSize=None, inputMode="bigwig", randomSeed=42,
                      flankPadChromosomes="all", flankPadMaxBins=None, flankPadMinRatio=None,
-                     featureSet="representative", usePairFeatures=True, filterEmptyWindows=True):
+                     featureSet="representative", usePairFeatures=True, filterEmptyWindows=True,
+                     includeIndicators=False, excludeFeatures=None):
     container = dataContainer.DataContainer(chromosome=chrom,
                                             matrixFilePath=matrix,
                                             chromatinFolder=chromatinpath,
@@ -353,7 +428,9 @@ def create_container(chrom, matrix, chromatinpath, binSize=None, inputMode="bigw
                                             flankPadMinRatio=flankPadMinRatio,
                                             featureSet=featureSet,
                                             usePairFeatures=usePairFeatures,
-                                            filterEmptyWindows=filterEmptyWindows)
+                                            filterEmptyWindows=filterEmptyWindows,
+                                            includeIndicators=includeIndicators,
+                                            excludeFeatures=excludeFeatures)
     return container
 
 def create_data(pTrainingMatrices, 
@@ -386,7 +463,10 @@ def create_data(pTrainingMatrices,
                 pFlankPadMinRatio=None,
                 pFeatureSet="representative",
                 pUsePairFeatures=True,
-                pFilterEmptyWindows=True):
+                pFilterEmptyWindows=True,
+                pIncludeIndicators=False,
+                pExcludeFeatures=None,
+                pSelectedFeaturesOut=None):
     os.makedirs(pOutputFolder, exist_ok=True)
     debugstate = None
     paramDict = locals().copy()
@@ -443,7 +523,8 @@ def create_data(pTrainingMatrices,
                 create_container(
                     chrom, matrix, chromatinpath, binSize=pBinSize, inputMode=pInputMode, randomSeed=pRandomSeed,
                     flankPadChromosomes=pFlankPadChromosomes, flankPadMaxBins=pFlankPadMaxBins, flankPadMinRatio=pFlankPadMinRatio,
-                    featureSet=pFeatureSet, usePairFeatures=pUsePairFeatures, filterEmptyWindows=pFilterEmptyWindows
+                    featureSet=pFeatureSet, usePairFeatures=pUsePairFeatures, filterEmptyWindows=pFilterEmptyWindows,
+                    includeIndicators=pIncludeIndicators, excludeFeatures=pExcludeFeatures
                 )
             )
     else:
@@ -453,7 +534,8 @@ def create_data(pTrainingMatrices,
                     create_container(
                         chrom, matrix, chromatinpath, binSize=pBinSize, inputMode=pInputMode, randomSeed=pRandomSeed,
                         flankPadChromosomes=pFlankPadChromosomes, flankPadMaxBins=pFlankPadMaxBins, flankPadMinRatio=pFlankPadMinRatio,
-                        featureSet=pFeatureSet, usePairFeatures=pUsePairFeatures, filterEmptyWindows=pFilterEmptyWindows
+                        featureSet=pFeatureSet, usePairFeatures=pUsePairFeatures, filterEmptyWindows=pFilterEmptyWindows,
+                        includeIndicators=pIncludeIndicators, excludeFeatures=pExcludeFeatures
                     )
                 )
 
@@ -464,7 +546,8 @@ def create_data(pTrainingMatrices,
                 create_container(
                     chrom, matrix, chromatinpath, binSize=pBinSize, inputMode=pInputMode, randomSeed=pRandomSeed,
                     flankPadChromosomes=pFlankPadChromosomes, flankPadMaxBins=pFlankPadMaxBins, flankPadMinRatio=pFlankPadMinRatio,
-                    featureSet=pFeatureSet, usePairFeatures=pUsePairFeatures, filterEmptyWindows=pFilterEmptyWindows
+                    featureSet=pFeatureSet, usePairFeatures=pUsePairFeatures, filterEmptyWindows=pFilterEmptyWindows,
+                    includeIndicators=pIncludeIndicators, excludeFeatures=pExcludeFeatures
                 )
             )
     else:
@@ -474,7 +557,8 @@ def create_data(pTrainingMatrices,
                     create_container(
                         chrom, matrix, chromatinpath, binSize=pBinSize, inputMode=pInputMode, randomSeed=pRandomSeed,
                         flankPadChromosomes=pFlankPadChromosomes, flankPadMaxBins=pFlankPadMaxBins, flankPadMinRatio=pFlankPadMinRatio,
-                        featureSet=pFeatureSet, usePairFeatures=pUsePairFeatures, filterEmptyWindows=pFilterEmptyWindows
+                        featureSet=pFeatureSet, usePairFeatures=pUsePairFeatures, filterEmptyWindows=pFilterEmptyWindows,
+                        includeIndicators=pIncludeIndicators, excludeFeatures=pExcludeFeatures
                     )
                 )
 
@@ -553,6 +637,8 @@ def create_data(pTrainingMatrices,
         "featureSet": pFeatureSet,
         "usePairFeatures": pUsePairFeatures,
         "filterEmptyWindows": pFilterEmptyWindows,
+        "includeIndicators": pIncludeIndicators,
+        "excludeFeatures": pExcludeFeatures,
     }
     if pExcludeRegions:
         missing = [f for f in pExcludeRegions if not os.path.isfile(f)]
@@ -615,6 +701,10 @@ def create_data(pTrainingMatrices,
     #storedFeatures is only set by writeTFRecord
     container0 = usedTrainContainerList[0]
 
+    selected_feat_names = list(container0.factorNames or [])
+    if isinstance(pSelectedFeaturesOut, list):
+        pSelectedFeaturesOut[:] = selected_feat_names
+
     #data is no longer needed
     for container in traindataContainerList + valdataContainerList:
         container.unloadData()
@@ -665,7 +755,14 @@ def training(pTfRecordFilenames,
              pTimesteps=1000,
              pSampleSteps=25,
              pLossMode="current",
-             pRawTargetMode=False
+             pRawTargetMode=False,
+             pModelType="diffusion",
+             pLossWeightDiscriminator=0.5,
+             pLossWeightAdversarial=1.0,
+             pLossTypePixel="L1",
+             pLossWeightTV=1e-10,
+             pLearningRateDiscriminator=1e-6,
+             pUnderpredBoost=1.5
              ):
 
         traindataRecords = [item for sublist in pTfRecordFilenames[0:pLengthTrainDataContainerList] for item in sublist]
@@ -764,31 +861,41 @@ def training(pTfRecordFilenames,
             if stored_shape is not None and len(stored_shape) >= 2:
                 pNumberOfFactors = int(stored_shape[1])
 
-        hicGanModel = hicGAN.HiCGAN(log_dir=pOutputFolder,
-                                    number_factors=pNumberOfFactors,
-                                    timesteps=pTimesteps,
-                                    sample_steps=pSampleSteps,
-                                    loss_weight_pixel=pLossWeightPixel,
-                                    foreground_loss_weight=pForegroundLossWeight,
-                                    peak_loss_weight=pPeakLossWeight,
-                                    x0_loss_weight=pX0LossWeight,
-                                    bg_l1_weight=pBgL1Weight,
-                                    leaky_clip_slope=pLeakyClipSlope,
-                                    dropout_rate=pDropout,
-                                    decay_steps=decay_steps,
-                                    input_size=pWindowSize,
-                                    learning_rate=pLearningRate,
-                                    adam_beta_1=pBeta1,
-                                    plot_type=pFigureFileFormat,
-                                    plot_frequency=pPlotFrequency,
-                                    scope=pScope,
-                                    mixed_precision=pMixedPrecision,
-                                    restore_checkpoint=pResume,
-                                    use_embedding=use_embedding,
-                                    enforce_symmetry=enforce_symmetry,
-                                    use_pair_features=bool(pUsePairFeatures) and (pInputMode == "feature_pack"),
-                                    loss_mode=pLossMode,
-                                    raw_target_mode=pRawTargetMode)
+        hicGanModel = hicGAN.create_model(
+            model_type=pModelType,
+            log_dir=pOutputFolder,
+            number_factors=pNumberOfFactors,
+            timesteps=pTimesteps,
+            sample_steps=pSampleSteps,
+            loss_weight_pixel=pLossWeightPixel,
+            loss_weight_adversarial=pLossWeightAdversarial,
+            loss_weight_discriminator=pLossWeightDiscriminator,
+            loss_weight_tv=pLossWeightTV,
+            loss_type_pixel=pLossTypePixel,
+            foreground_loss_weight=pForegroundLossWeight,
+            underpred_boost_factor=pUnderpredBoost,
+            peak_loss_weight=pPeakLossWeight,
+            x0_loss_weight=pX0LossWeight,
+            bg_l1_weight=pBgL1Weight,
+            leaky_clip_slope=pLeakyClipSlope,
+            dropout_rate=pDropout,
+            decay_steps=decay_steps,
+            input_size=pWindowSize,
+            learning_rate=pLearningRate,
+            learning_rate_generator=pLearningRate,
+            learning_rate_discriminator=pLearningRateDiscriminator,
+            adam_beta_1=pBeta1,
+            plot_type=pFigureFileFormat,
+            plot_frequency=pPlotFrequency,
+            scope=pScope,
+            mixed_precision=pMixedPrecision,
+            restore_checkpoint=pResume,
+            use_embedding=use_embedding,
+            enforce_symmetry=enforce_symmetry,
+            use_pair_features=bool(pUsePairFeatures) and (pInputMode == "feature_pack"),
+            loss_mode=pLossMode,
+            raw_target_mode=pRawTargetMode,
+        )
         
         hicGanModel.plotModels(pOutputPath=pOutputFolder, pFigureFileFormat=pFigureFileFormat)
 
@@ -826,13 +933,21 @@ def main(args=None):
             return
         with open(meta_file, "rb") as f:
             loaded_meta = pickle.load(f)
+        if isinstance(loaded_meta, dict) and loaded_meta.get("modelType"):
+            args.modelType = str(loaded_meta["modelType"]).lower()
 
+    modelType = str(args.modelType or "diffusion").strip().lower()
     need_raw_sources = (not args.trainOnly) or (args.targetValueRange and str(args.targetValueRange).lower() == "auto")
 
     # Resolve splitFile for trainingChromosomes and validationChromosomes when omitted
     if need_raw_sources and (args.trainingChromosomes is None or args.validationChromosomes is None):
-        split_candidates = [args.splitFile] if args.splitFile else ["hicgan/data/splits.txt", "data/splits.txt"]
-        resolved_split = next((p for p in split_candidates if p and os.path.exists(p)), None)
+        if args.splitFile:
+            if not os.path.exists(args.splitFile):
+                raise SystemExit(f"Aborting. Provided --splitFile not found: {args.splitFile}")
+            resolved_split = args.splitFile
+        else:
+            split_candidates = ["hicgan/data/splits.txt", "data/splits.txt"]
+            resolved_split = next((p for p in split_candidates if p and os.path.exists(p)), None)
         if resolved_split is None:
             raise SystemExit(
                 "Aborting. Provide --trainingChromosomes (-tchroms) and --validationChromosomes (-vchroms), "
@@ -847,11 +962,16 @@ def main(args=None):
 
     # Resolve dataDir for trainingMatrices and validationMatrices when omitted
     if need_raw_sources and (args.trainingMatrices is None or args.validationMatrices is None):
-        data_candidates = [args.dataDir] if args.dataDir else [
-            "hicgan/data/rna_gt",
-            "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count",
-        ]
-        resolved_data = next((p for p in data_candidates if p and os.path.exists(p)), None)
+        if args.dataDir:
+            if not os.path.exists(args.dataDir):
+                raise SystemExit(f"Aborting. Provided --dataDir not found: {args.dataDir}")
+            resolved_data = args.dataDir
+        else:
+            data_candidates = [
+                "hicgan/data/rna_gt",
+                "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count",
+            ]
+            resolved_data = next((p for p in data_candidates if p and os.path.exists(p)), None)
         if resolved_data is None:
             raise SystemExit(
                 "Aborting. Provide --trainingMatrices (-tm) and --validationMatrices (-vm), "
@@ -862,7 +982,7 @@ def main(args=None):
         if args.validationMatrices is None:
             args.validationMatrices = [resolved_data]
 
-    # Auto-resolve feature_pack directory when chromatin folders are omitted and inputMode is not random2d
+    # Auto-resolve feature_pack directory ONLY when chromatin folders are completely omitted and inputMode is not random2d
     if (not args.trainOnly) and args.inputMode != "random2d" and (not args.trainingChromatinFolders or not args.validationChromatinFolders):
         fp_candidates = ["data/feature_paketi_20261029", "data/feature_pack"]
         resolved_fp = next((p for p in fp_candidates if os.path.exists(p) and featurePack.is_feature_pack_source(p)), None)
@@ -886,7 +1006,10 @@ def main(args=None):
         inputMode = "feature_pack"
     windowMode = args.windowMode
     featureSet = args.featureSet
+    includeIndicators = bool(args.includeIndicators)
+    excludeFeatures = featurePack.parse_exclude_features(args.excludeFeatures)
     usePairFeatures = bool(args.usePairFeatures) and (inputMode == "feature_pack")
+    speciesTag = args.species or (loaded_meta.get("species") if loaded_meta else None)
     randomSeed = args.seed if args.seed is not None else (loaded_meta.get("seed", 42) if loaded_meta else 42)
 
     if args.logpNorm is False:
@@ -898,15 +1021,13 @@ def main(args=None):
     lossCfg = resolve_loss_mode_params(args)
 
     log.info(
-        "[MAIN] Starting hicTraining (Diffusion): inputMode=%s, windowMode=%s, gridStride=%s, windowSize=%d, "
-        "featureSet=%s, usePairFeatures=%s, targetNorm=%s, logpNorm=%s, lossMode=%s (lwp=%s, flw=%s, plw=%s, xlw=%s, bglw=%s), "
-        "timesteps=%d, sampleSteps=%d, dropout=%s, earlyStoppingPatience=%s, binSize=%d, logTransformTarget=%s, seed=%s",
-        inputMode, windowMode, str(args.gridStride), args.windowSize,
-        featureSet, str(usePairFeatures), str(args.targetNorm), str(args.targetNorm != "none"),
-        lossCfg["lossMode"], str(lossCfg["lossWeightPixel"]), str(lossCfg["foregroundLossWeight"]),
-        str(lossCfg["peakLossWeight"]), str(lossCfg["x0LossWeight"]), str(lossCfg["bgL1Weight"]),
-        args.timesteps, args.sampleSteps,
-        str(args.dropout), str(args.earlyStoppingPatience),
+        "[MAIN] Starting hicTraining (%s): species=%s, inputMode=%s, windowMode=%s, gridStride=%s, windowSize=%d, "
+        "featureSet=%s, includeIndicators=%s, excludeFeatures=%s, usePairFeatures=%s, targetNorm=%s, logpNorm=%s, "
+        "lossMode=%s, dropout=%s, earlyStoppingPatience=%s, binSize=%d, logTransformTarget=%s, seed=%s",
+        modelType, str(speciesTag), inputMode, windowMode, str(args.gridStride), args.windowSize,
+        featureSet, str(includeIndicators), str(excludeFeatures), str(usePairFeatures),
+        str(args.targetNorm), str(args.targetNorm != "none"),
+        lossCfg["lossMode"], str(args.dropout), str(args.earlyStoppingPatience),
         args.binSize, str(args.logTransformTarget), str(args.seed)
     )
 
@@ -1001,9 +1122,12 @@ def main(args=None):
                 strategy = tf.distribute.OneDeviceStrategy(device="/CPU:0")
             elif args.multiGPUTraining:
                 # --- MULTI GPU SETUP ---
-                tf.config.set_visible_devices(physical_gpus, 'GPU')
-                for gpu_device in physical_gpus:
-                    tf.config.experimental.set_memory_growth(gpu_device, True)
+                try:
+                    tf.config.set_visible_devices(physical_gpus, 'GPU')
+                    for gpu_device in physical_gpus:
+                        tf.config.experimental.set_memory_growth(gpu_device, True)
+                except RuntimeError as rt_err:
+                    log.warning("Skipping GPU device reconfiguration (already initialized): %s", rt_err)
                 strategy = tf.distribute.MirroredStrategy()
                 log.info(f"Using MirroredStrategy on {len(physical_gpus)} GPUs")
             else:
@@ -1013,10 +1137,14 @@ def main(args=None):
                 if target_index < 0 or target_index >= len(physical_gpus):
                     raise ValueError(f"Invalid GPU index: {target_index}. Available: {len(physical_gpus)}")
 
-                tf.config.set_visible_devices(physical_gpus[target_index], 'GPU')
-                tf.config.experimental.set_memory_growth(physical_gpus[target_index], True)
-                log.info("Physically selected GPU: {}".format(physical_gpus[target_index].name))
-                strategy = tf.distribute.OneDeviceStrategy(device="/GPU:0")
+                try:
+                    tf.config.set_visible_devices(physical_gpus[target_index], 'GPU')
+                    tf.config.experimental.set_memory_growth(physical_gpus[target_index], True)
+                    log.info("Physically selected GPU: {}".format(physical_gpus[target_index].name))
+                except RuntimeError as rt_err:
+                    log.warning("Skipping GPU device reconfiguration (already initialized): %s", rt_err)
+                dev = "/GPU:0" if tf.config.list_logical_devices("GPU") else "/CPU:0"
+                strategy = tf.distribute.OneDeviceStrategy(device=dev)
 
         except Exception as e:
             print("Error during GPU setup: {}".format(e))
@@ -1038,6 +1166,7 @@ def main(args=None):
             writeTargetNorm = "none" if resolvedTargetRange is not None else args.targetNorm
             writeScaleNorm = False if resolvedTargetRange is not None else args.noScaleNorm
             writeLogTransform = False if resolvedTargetRange is not None else args.logTransformTarget
+            selectedFeatureNames = []
             tfRecordFilenames, traindataContainerListLength, nr_samples_list, storedFeatures, nr_factors = create_data(
                 args.trainingMatrices, 
                 args.trainingChromosomes, 
@@ -1069,7 +1198,10 @@ def main(args=None):
                 pFlankPadMinRatio=args.flankPadMinRatio,
                 pFeatureSet=featureSet,
                 pUsePairFeatures=usePairFeatures,
-                pFilterEmptyWindows=args.filterEmptyWindows
+                pFilterEmptyWindows=args.filterEmptyWindows,
+                pIncludeIndicators=includeIndicators,
+                pExcludeFeatures=excludeFeatures,
+                pSelectedFeaturesOut=selectedFeatureNames,
             )
             targetsScaledAtWriteTime = bool(
                 writeTargetNorm != "none"
@@ -1098,22 +1230,40 @@ def main(args=None):
                 "flankPadMinRatio": args.flankPadMinRatio,
                 "filterEmptyWindows": args.filterEmptyWindows,
                 "featureSet": featureSet,
+                "includeIndicators": includeIndicators,
+                "excludeFeatures": excludeFeatures,
+                "selectedFeatureNames": selectedFeatureNames,
+                "selectedFeatureCount": len(selectedFeatureNames),
                 "usePairFeatures": usePairFeatures,
-                "modelType": "diffusion",
+                "modelType": modelType,
+                "species": speciesTag,
                 "lossMode": lossCfg["lossMode"],
                 "lossWeightPixel": lossCfg["lossWeightPixel"],
                 "foregroundLossWeight": lossCfg["foregroundLossWeight"],
-                "peakLossWeight": lossCfg["peakLossWeight"],
-                "x0LossWeight": lossCfg["x0LossWeight"],
                 "bgL1Weight": lossCfg["bgL1Weight"],
-                "leakyClipSlope": lossCfg["leakyClipSlope"],
-                "timesteps": int(args.timesteps),
-                "sampleSteps": int(args.sampleSteps),
                 "dropout": args.dropout,
                 "earlyStoppingPatience": args.earlyStoppingPatience,
                 "seed": randomSeed,
                 "created_at": datetime.utcnow().isoformat()
             }
+            if modelType == "cgan":
+                meta.update({
+                    "lossTypePixel": lossCfg["lossTypePixel"],
+                    "underpredBoost": lossCfg["underpredBoost"],
+                    "lossWeightDiscriminator": float(args.lossWeightDiscriminator),
+                    "lossWeightAdversarial": float(args.lossWeightAdversarial),
+                    "lossWeightTV": float(args.lossWeightTV),
+                    "learningRateGenerator": float(args.learningRate),
+                    "learningRateDiscriminator": float(args.learningRateDiscriminator),
+                })
+            else:
+                meta.update({
+                    "peakLossWeight": lossCfg["peakLossWeight"],
+                    "x0LossWeight": lossCfg["x0LossWeight"],
+                    "leakyClipSlope": lossCfg["leakyClipSlope"],
+                    "timesteps": int(args.timesteps),
+                    "sampleSteps": int(args.sampleSteps),
+                })
             outfile = os.path.join(args.outputFolder, "hicgan_metadata.pkl")
             with open(outfile, "wb") as f:
                 pickle.dump(meta, f, protocol=pickle.HIGHEST_PROTOCOL)
@@ -1130,7 +1280,10 @@ def main(args=None):
                 inputMode = meta.get("inputMode", inputMode)
                 windowMode = meta.get("windowMode", windowMode)
                 featureSet = meta.get("featureSet", featureSet)
+                includeIndicators = meta.get("includeIndicators", includeIndicators)
+                excludeFeatures = meta.get("excludeFeatures", excludeFeatures)
                 usePairFeatures = meta.get("usePairFeatures", usePairFeatures)
+                modelType = meta.get("modelType", modelType)
                 if "windowSize" in meta and meta["windowSize"] is not None:
                     args.windowSize = int(meta["windowSize"])
                 if not args.logTransformTarget and meta.get("logTransformTarget"):
@@ -1165,17 +1318,24 @@ def main(args=None):
                 pWindowMode=windowMode,
                 pLogTransformTarget=args.logTransformTarget,
                 pForegroundLossWeight=lossCfg["foregroundLossWeight"],
-                pPeakLossWeight=lossCfg["peakLossWeight"],
-                pX0LossWeight=lossCfg["x0LossWeight"],
+                pPeakLossWeight=lossCfg.get("peakLossWeight", 10.0),
+                pX0LossWeight=lossCfg.get("x0LossWeight", 1.0),
                 pBgL1Weight=lossCfg["bgL1Weight"],
-                pLeakyClipSlope=lossCfg["leakyClipSlope"],
+                pLeakyClipSlope=lossCfg.get("leakyClipSlope", 0.25),
                 pDropout=args.dropout,
                 pEarlyStoppingPatience=args.earlyStoppingPatience,
                 pUsePairFeatures=usePairFeatures,
                 pTimesteps=args.timesteps,
                 pSampleSteps=args.sampleSteps,
                 pLossMode=lossCfg["lossMode"],
-                pRawTargetMode=eff_raw_target
+                pRawTargetMode=eff_raw_target,
+                pModelType=modelType,
+                pLossWeightDiscriminator=args.lossWeightDiscriminator,
+                pLossWeightAdversarial=args.lossWeightAdversarial,
+                pLossTypePixel=lossCfg.get("lossTypePixel", "L1"),
+                pLossWeightTV=args.lossWeightTV,
+                pLearningRateDiscriminator=args.learningRateDiscriminator,
+                pUnderpredBoost=lossCfg.get("underpredBoost", 1.5),
             )
         if not args.keepTFRecords and ((args.trainOnly and not args.createDataOnly) or (not args.createDataOnly and not args.trainOnly)):
             delete_model_files(pTFRecordFiles=tfRecordFilenames)

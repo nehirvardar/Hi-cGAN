@@ -1460,6 +1460,8 @@ def evaluate_predictions_dir(
     chromatin_dir: str = None,
     feature_set: str = "representative",
     use_pair_features: bool = True,
+    include_indicators: bool = False,
+    exclude_features=None,
 ):
     """
     Unified Referee Evaluation for a directory of predicted chromosome `.npz` files (`pred_npz_dir`)
@@ -1514,7 +1516,12 @@ def evaluate_predictions_dir(
                     input_title = f"Girdi (2D kmer7_revcomp_cosine) chr{chrom}"
                 else:
                     feat_arr, _ = featurePack.get_chrom_bin_features(
-                        chromatin_dir, chrom, pFeatureSet=feature_set, pNumBins=n_bins
+                        chromatin_dir,
+                        chrom,
+                        pFeatureSet=feature_set,
+                        pNumBins=n_bins,
+                        pIncludeIndicators=include_indicators,
+                        pExcludeFeatures=exclude_features,
                     )
                     if feat_arr is not None and feat_arr.size > 0:
                         input_mat = np.asarray(feat_arr, dtype=np.float64)
@@ -1923,6 +1930,8 @@ def _audit_comparison_fairness(cgan_info: dict, diff_info: dict, common_chroms: 
     so any discrepancy in splits, binSize, windowSize, gridStride, normalization,
     SAT filtering, blendMode, dropout, or feature representation is explicitly logged.
     """
+    from . import featurePack
+
     m1 = cgan_info.get("meta", {})
     m2 = diff_info.get("meta", {})
     fields = [
@@ -1932,6 +1941,9 @@ def _audit_comparison_fairness(cgan_info: dict, diff_info: dict, common_chroms: 
         "gridStride",
         "inputMode",
         "featureSet",
+        "includeIndicators",
+        "excludeFeatures",
+        "selectedFeatureCount",
         "usePairFeatures",
         "filterEmptyWindows",
         "targetNorm",
@@ -1963,6 +1975,10 @@ def _audit_comparison_fairness(cgan_info: dict, diff_info: dict, common_chroms: 
                     is_eq = bool(np.isclose(float(v1), float(v2), rtol=1e-4, atol=1e-6))
                 except Exception:
                     is_eq = (v1 == v2)
+            elif k == "excludeFeatures":
+                e1 = sorted(x.lower() for x in featurePack.parse_exclude_features(v1))
+                e2 = sorted(x.lower() for x in featurePack.parse_exclude_features(v2))
+                is_eq = (e1 == e2)
             else:
                 is_eq = (v1 == v2)
             if is_eq:
@@ -2006,6 +2022,8 @@ def compare_two_models(
     feature_set: str = "representative",
     use_pair_features: bool = True,
     max_heatmap_chroms: int = 4,
+    include_indicators: bool = False,
+    exclude_features=None,
 ) -> dict:
     """
     Fair head-to-head comparison between Phase 1 cGAN (`cgan_dir`),
@@ -2143,7 +2161,12 @@ def compare_two_models(
                         input_title = f"Girdi (Input)\n2D kmer7_revcomp_cosine chr{chrom}"
                     else:
                         feat_arr, _ = featurePack.get_chrom_bin_features(
-                            chromatin_dir, chrom, pFeatureSet=feature_set, pNumBins=n_bins
+                            chromatin_dir,
+                            chrom,
+                            pFeatureSet=feature_set,
+                            pNumBins=n_bins,
+                            pIncludeIndicators=include_indicators,
+                            pExcludeFeatures=exclude_features,
                         )
                         if feat_arr is not None and feat_arr.size > 0:
                             input_mat = np.asarray(feat_arr, dtype=np.float64)
@@ -2419,6 +2442,19 @@ def compare_two_models(
         "leaderboard": df_lb,
         "per_chromosome": df_per_chrom,
         "fairness_audit": fairness,
+        "eval_window_size": cmp_ws,
+        "common_chroms": common_chroms,
+        "distance_curves": {
+            "cgan": dist_curves_cgan,
+            "diffusion": dist_curves_diff,
+            "bin_size": int(bin_size),
+        },
+        "cgan_df": df_c,
+        "diff_df": df_d,
+        "cgan_train_dir": cgan_info["train_dir"],
+        "diff_train_dir": diff_info["train_dir"],
+        "cgan_meta": cgan_info.get("meta", {}),
+        "diff_meta": diff_info.get("meta", {}),
         "summary_metrics": {
             "cgan_pearson_auc": cgan_pauc_mean,
             "diffusion_pearson_auc": diff_pauc_mean,
@@ -2441,6 +2477,529 @@ def compare_two_models(
             "per_chrom_png": per_chrom_png,
             "distance_curves_png": dist_png,
             "heatmap_pngs": heatmap_files,
+        },
+    }
+
+
+def _safe_mean_std(series: pd.Series):
+    vals = pd.to_numeric(series, errors="coerce").dropna()
+    if vals.empty:
+        return np.nan, np.nan
+    return float(vals.mean()), float(vals.std(ddof=0))
+
+
+def _aggregate_distance_curves(curves_list: list, max_bins: int = 80):
+    if not curves_list:
+        return None
+    min_len = min(len(dc["distances"]) for dc in curves_list)
+    min_len = min(min_len, max_bins)
+    if min_len < 2:
+        return None
+    dists = curves_list[0]["distances"][:min_len]
+    pr_stack = np.vstack([dc["pearson_by_d"][:min_len] for dc in curves_list])
+    sp_stack = np.vstack([dc["spearman_by_d"][:min_len] for dc in curves_list])
+
+    def _nanmean_cols(stk):
+        out = np.full(stk.shape[1], np.nan, dtype=np.float64)
+        valid = ~np.all(np.isnan(stk), axis=0)
+        if np.any(valid):
+            out[valid] = np.nanmean(stk[:, valid], axis=0)
+        return out
+
+    return {
+        "distances": dists,
+        "pearson": _nanmean_cols(pr_stack),
+        "spearman": _nanmean_cols(sp_stack),
+    }
+
+
+def _compute_baseline_summary(gt_dir: str, chroms: list, bin_size: int, max_distance_bins=None):
+    from . import utils
+    rows = []
+    for ch in chroms:
+        gt_sp, _ = utils.getMatrixFromNpz(gt_dir, ch, pBinSizeInt=bin_size)
+        gt_dense = np.asarray(gt_sp.toarray(), dtype=np.float64)
+        base_dense = build_distance_decay_baseline(gt_dense)
+        rows.append(
+            evaluate_chromosome_pair(
+                gt_dense,
+                base_dense,
+                chrom=ch,
+                include_baseline=False,
+                max_distance_bins=max_distance_bins,
+            )
+        )
+    if not rows:
+        return np.nan, np.nan
+    dfb = pd.DataFrame(rows)
+    return float(dfb["Pearson_AUC"].mean()), float(dfb["Spearman_AUC"].mean())
+
+
+def compare_four_scenarios(
+    scenarios: dict,
+    out_root: str,
+    max_heatmap_chroms: int = 4,
+) -> dict:
+    """
+    Run within-species fair comparisons (Human: cGAN vs Diffusion, Mouse: cGAN vs Diffusion)
+    and synthesize a 2x2 cross-species summary under `<out_root>/comparison_4way`.
+
+    Handles partial availability gracefully (e.g. when mouse data is not yet present).
+    """
+    from . import utils, featurePack
+
+    comp_dir = os.path.join(out_root, "comparison_4way")
+    os.makedirs(comp_dir, exist_ok=True)
+
+    species_order = ("human", "mouse")
+    species_labels = {"human": "Human (GRCh38)", "mouse": "Mouse (mm10)"}
+    scenario_order = ["human_cgan", "human_diffusion", "mouse_cgan", "mouse_diffusion"]
+
+    within_species = {}
+    curve_by_species = {}
+    loss_by_scenario = {}
+    summary_rows = {}
+
+    def _try_resolve_run(sc):
+        if not sc:
+            return None
+        rdir = sc.get("run_dir")
+        if not rdir or not os.path.exists(rdir):
+            return None
+        try:
+            return _resolve_model_run_artifacts(rdir, chroms=sc.get("chroms"))
+        except FileNotFoundError:
+            return None
+
+    def _best_ep_val(train_dir):
+        dfl = parse_training_losses(train_dir) if train_dir and os.path.isdir(train_dir) else pd.DataFrame()
+        if dfl is None or dfl.empty:
+            return dfl, 0, np.nan
+        col = (
+            "val_total"
+            if ("val_total" in dfl.columns and not dfl["val_total"].isna().all())
+            else ("val_pixel" if ("val_pixel" in dfl.columns and not dfl["val_pixel"].isna().all()) else "val_gen_total")
+        )
+        if col not in dfl.columns or dfl[col].isna().all():
+            return dfl, int(len(dfl)), np.nan
+        idx = int(dfl[col].idxmin())
+        return dfl, int(dfl.loc[idx, "epoch"]), float(dfl.loc[idx, col])
+
+    def _base_row(sid, sc, status_str):
+        m = sc.get("meta") or {}
+        excl_norm = featurePack.parse_exclude_features(m.get("excludeFeatures", sc.get("exclude_features")))
+        n_feat = m.get("selectedFeatureCount", sc.get("n_features"))
+        return {
+            "Scenario": sid,
+            "Species": species_labels.get(sc.get("species", ""), sc.get("species", "")),
+            "Model": "cGAN" if sc.get("model_type") == "cgan" else "Diffusion",
+            "Status": status_str,
+            "FeatureSet": m.get("featureSet", sc.get("feature_set", "")),
+            "IncludeIndicators": m.get("includeIndicators", sc.get("include_indicators", False)),
+            "UsePairFeatures": m.get("usePairFeatures", sc.get("use_pair_features", False)),
+            "ExcludeFeatures": ",".join(excl_norm) if excl_norm else "",
+            "N_Features": n_feat if n_feat is not None else np.nan,
+            "N_Test_Chroms": 0,
+            "Chromosomes": "",
+            "Fair_Within_Species": False,
+            "Best_Epoch": 0,
+            "Min_Val_Loss": np.nan,
+            "Pearson_AUC_mean": np.nan,
+            "Pearson_AUC_std": np.nan,
+            "Spearman_AUC_mean": np.nan,
+            "Spearman_AUC_std": np.nan,
+            "DistStrat_Pearson_raw_mean": np.nan,
+            "DistStrat_Spearman_raw_mean": np.nan,
+            "Band_Pearson_raw_mean": np.nan,
+            "Band_Spearman_raw_mean": np.nan,
+            "MAE_raw_mean": np.nan,
+            "MSE_raw_mean": np.nan,
+            "RMSE_raw_mean": np.nan,
+            "SSIM_log1p_mean": np.nan,
+            "PSNR_log1p_mean": np.nan,
+            "Baseline_Pearson_AUC": np.nan,
+            "Baseline_Spearman_AUC": np.nan,
+            "Delta_vs_Baseline_Pearson_AUC": np.nan,
+            "Delta_Diff_minus_cGAN_Pearson_AUC": np.nan,
+            "Delta_Diff_minus_cGAN_Spearman_AUC": np.nan,
+        }
+
+    def _fill_metrics(row, df_metrics, base_pauc, base_sauc, chroms_used, fair_flag, best_ep, min_vloss):
+        p_m, p_s = _safe_mean_std(df_metrics["Pearson_AUC"])
+        s_m, s_s = _safe_mean_std(df_metrics["Spearman_AUC"])
+        row["Status"] = "completed"
+        row["N_Test_Chroms"] = int(len(df_metrics))
+        row["Chromosomes"] = ",".join(f"chr{c}" for c in chroms_used)
+        row["Fair_Within_Species"] = bool(fair_flag)
+        row["Best_Epoch"] = int(best_ep)
+        row["Min_Val_Loss"] = float(min_vloss) if np.isfinite(min_vloss) else np.nan
+        row["Pearson_AUC_mean"] = p_m
+        row["Pearson_AUC_std"] = p_s
+        row["Spearman_AUC_mean"] = s_m
+        row["Spearman_AUC_std"] = s_s
+        row["DistStrat_Pearson_raw_mean"] = float(df_metrics["DistStrat_Pearson_raw"].mean())
+        row["DistStrat_Spearman_raw_mean"] = float(df_metrics["DistStrat_Spearman_raw"].mean())
+        row["Band_Pearson_raw_mean"] = float(df_metrics["Pearson_all_raw"].mean())
+        row["Band_Spearman_raw_mean"] = float(df_metrics["Spearman_all_raw"].mean())
+        row["MAE_raw_mean"] = float(df_metrics["MAE_raw"].mean())
+        row["MSE_raw_mean"] = float(df_metrics["MSE_raw"].mean())
+        row["RMSE_raw_mean"] = float(df_metrics["RMSE_raw"].mean())
+        row["SSIM_log1p_mean"] = float(df_metrics["SSIM_log1p"].mean())
+        row["PSNR_log1p_mean"] = float(df_metrics["PSNR_log1p"].mean())
+        row["Baseline_Pearson_AUC"] = float(base_pauc) if np.isfinite(base_pauc) else np.nan
+        row["Baseline_Spearman_AUC"] = float(base_sauc) if np.isfinite(base_sauc) else np.nan
+        row["Delta_vs_Baseline_Pearson_AUC"] = (p_m - float(base_pauc)) if np.isfinite(base_pauc) else np.nan
+
+    for sp in species_order:
+        cid = f"{sp}_cgan"
+        did = f"{sp}_diffusion"
+        sc_c = dict(scenarios.get(cid) or {"species": sp, "model_type": "cgan"})
+        sc_d = dict(scenarios.get(did) or {"species": sp, "model_type": "diffusion"})
+
+        info_c = _try_resolve_run(sc_c)
+        info_d = _try_resolve_run(sc_d)
+        if info_c:
+            sc_c["meta"] = info_c.get("meta") or sc_c.get("meta") or {}
+        if info_d:
+            sc_d["meta"] = info_d.get("meta") or sc_d.get("meta") or {}
+
+        gt_dir = sc_c.get("gt_dir") or sc_d.get("gt_dir")
+        bin_size = int(sc_c.get("bin_size") or sc_d.get("bin_size") or 250000)
+        chromatin_dir = sc_c.get("chromatin_dir") or sc_d.get("chromatin_dir")
+        feat_set = sc_c.get("feature_set") or sc_d.get("feature_set") or "core_shared"
+        inc_ind = bool(sc_c.get("include_indicators", sc_d.get("include_indicators", False)))
+        excl_feat = sc_c.get("exclude_features") if sc_c.get("exclude_features") is not None else sc_d.get("exclude_features")
+        use_pair = bool(sc_c.get("use_pair_features", sc_d.get("use_pair_features", True)))
+
+        gt_ok = bool(gt_dir and os.path.exists(gt_dir) and utils.isNpzMatrixSource(gt_dir))
+
+        row_c = _base_row(cid, sc_c, sc_c.get("status") or "pending")
+        row_d = _base_row(did, sc_d, sc_d.get("status") or "pending")
+
+        if info_c is not None and info_d is not None and gt_ok:
+            sp_eval_dir = os.path.join(out_root, f"comparison_{sp}")
+            res_2 = compare_two_models(
+                cgan_dir=sc_c["run_dir"],
+                diffusion_dir=sc_d["run_dir"],
+                npz_data_dir=gt_dir,
+                eval_out_dir=sp_eval_dir,
+                bin_size=bin_size,
+                chroms=sc_c.get("chroms") or sc_d.get("chroms"),
+                cgan_name=f"{species_labels.get(sp, sp)}: cGAN",
+                diffusion_name=f"{species_labels.get(sp, sp)}: Diffusion",
+                chromatin_dir=chromatin_dir,
+                feature_set=feat_set,
+                use_pair_features=use_pair,
+                max_heatmap_chroms=max_heatmap_chroms,
+                include_indicators=inc_ind,
+                exclude_features=excl_feat,
+            )
+            within_species[sp] = res_2
+            common_chroms = res_2["common_chroms"]
+            cmp_ws = res_2["eval_window_size"]
+            base_pauc, base_sauc = _compute_baseline_summary(gt_dir, common_chroms, bin_size, max_distance_bins=cmp_ws)
+
+            dfl_c, ep_c, vl_c = _best_ep_val(info_c["train_dir"])
+            dfl_d, ep_d, vl_d = _best_ep_val(info_d["train_dir"])
+            loss_by_scenario[cid] = dfl_c
+            loss_by_scenario[did] = dfl_d
+
+            fair_flag = bool(res_2["fairness_audit"]["fair_comparison"])
+            _fill_metrics(row_c, res_2["cgan_df"], base_pauc, base_sauc, common_chroms, fair_flag, ep_c, vl_c)
+            _fill_metrics(row_d, res_2["diff_df"], base_pauc, base_sauc, common_chroms, fair_flag, ep_d, vl_d)
+
+            delta_p = row_d["Pearson_AUC_mean"] - row_c["Pearson_AUC_mean"]
+            delta_s = row_d["Spearman_AUC_mean"] - row_c["Spearman_AUC_mean"]
+            row_c["Delta_Diff_minus_cGAN_Pearson_AUC"] = delta_p
+            row_d["Delta_Diff_minus_cGAN_Pearson_AUC"] = delta_p
+            row_c["Delta_Diff_minus_cGAN_Spearman_AUC"] = delta_s
+            row_d["Delta_Diff_minus_cGAN_Spearman_AUC"] = delta_s
+
+            curve_by_species[sp] = {
+                "bin_size": bin_size,
+                "cgan": _aggregate_distance_curves(res_2["distance_curves"]["cgan"]),
+                "diffusion": _aggregate_distance_curves(res_2["distance_curves"]["diffusion"]),
+                "cgan_pauc": row_c["Pearson_AUC_mean"],
+                "diff_pauc": row_d["Pearson_AUC_mean"],
+                "cgan_sauc": row_c["Spearman_AUC_mean"],
+                "diff_sauc": row_d["Spearman_AUC_mean"],
+            }
+        else:
+            # Handle partial single-model or pending species cleanly
+            curve_entry = {"bin_size": bin_size, "cgan": None, "diffusion": None}
+            for sid, sc_x, info_x, row_x, key_x in (
+                (cid, sc_c, info_c, row_c, "cgan"),
+                (did, sc_d, info_d, row_d, "diffusion"),
+            ):
+                if info_x is not None and gt_ok:
+                    chroms_x = sorted(
+                        info_x["chrom_map"].keys(),
+                        key=lambda x: (0, int(x)) if x.isdigit() else (1, x),
+                    )
+                    ws_x = info_x.get("meta", {}).get("windowSize") or _resolve_eval_window_size(info_x["npz_dir"])
+                    ws_x = int(ws_x) if ws_x else None
+                    m_rows = []
+                    dc_list = []
+                    for ch in chroms_x:
+                        gt_sp, _ = utils.getMatrixFromNpz(gt_dir, ch, pBinSizeInt=bin_size)
+                        pr_sp = sparse.load_npz(info_x["chrom_map"][ch])
+                        gt_d = np.asarray(gt_sp.toarray(), dtype=np.float64)
+                        pr_d = np.asarray(pr_sp.toarray(), dtype=np.float64)
+                        if gt_d.shape == pr_d.shape:
+                            m_rows.append(
+                                evaluate_chromosome_pair(gt_d, pr_d, chrom=ch, include_baseline=False, max_distance_bins=ws_x)
+                            )
+                            dc_list.append(compute_distance_curves(gt_d, pr_d, max_distance_bins=ws_x))
+                    if m_rows:
+                        df_x = pd.DataFrame(m_rows)
+                        bp, bs = _compute_baseline_summary(gt_dir, chroms_x, bin_size, max_distance_bins=ws_x)
+                        dfl_x, ep_x, vl_x = _best_ep_val(info_x["train_dir"])
+                        loss_by_scenario[sid] = dfl_x
+                        _fill_metrics(row_x, df_x, bp, bs, chroms_x, False, ep_x, vl_x)
+                        curve_entry[key_x] = _aggregate_distance_curves(dc_list)
+                        curve_entry[f"{key_x}_pauc"] = row_x["Pearson_AUC_mean"]
+                        curve_entry[f"{key_x}_sauc"] = row_x["Spearman_AUC_mean"]
+                else:
+                    loss_by_scenario[sid] = pd.DataFrame()
+            curve_by_species[sp] = curve_entry
+
+        summary_rows[cid] = row_c
+        summary_rows[did] = row_d
+
+    df_summary = pd.DataFrame([summary_rows[s] for s in scenario_order])
+    summary_csv = os.path.join(comp_dir, "benchmark_4way_summary.csv")
+    summary_json = os.path.join(comp_dir, "benchmark_4way_summary.json")
+    df_summary.to_csv(summary_csv, index=False)
+    with open(summary_json, "w", encoding="utf-8") as fh:
+        json.dump(df_summary.to_dict(orient="records"), fh, indent=2, default=str)
+
+    # Plot 1: 2x2 Metrics Comparison Chart
+    metrics_png = None
+    fig_m = None
+    try:
+        completed = df_summary[df_summary["Status"] == "completed"]
+        fig_m, (ax_c, ax_e) = plt.subplots(1, 2, figsize=(15.5, 5.6))
+        if not completed.empty:
+            corr_cols = [
+                ("Pearson_AUC_mean", "Pearson AUC"),
+                ("Spearman_AUC_mean", "Spearman AUC"),
+                ("DistStrat_Pearson_raw_mean", "DistStrat r(d)"),
+                ("DistStrat_Spearman_raw_mean", "DistStrat ρ(d)"),
+                ("SSIM_log1p_mean", "SSIM (log1p)"),
+            ]
+            err_cols = [("MAE_raw_mean", "MAE (raw)"), ("RMSE_raw_mean", "RMSE (raw)")]
+            colors = {
+                "human_cgan": "#ff7f0e",
+                "human_diffusion": "#1f77b4",
+                "mouse_cgan": "#d62728",
+                "mouse_diffusion": "#2ca02c",
+            }
+            n_sc = len(completed)
+            w = min(0.18, 0.72 / max(n_sc, 1))
+            x_c = np.arange(len(corr_cols))
+            x_e = np.arange(len(err_cols))
+            for idx_s, (_, srow) in enumerate(completed.iterrows()):
+                sid = srow["Scenario"]
+                offset = (idx_s - (n_sc - 1) / 2.0) * w
+                cvals = [float(srow[col]) if pd.notna(srow[col]) else 0.0 for col, _ in corr_cols]
+                evals = [float(srow[col]) if pd.notna(srow[col]) else 0.0 for col, _ in err_cols]
+                lbl = f"{srow['Species'].split()[0]} {srow['Model']}"
+                col_hex = colors.get(sid, "#333333")
+                ax_c.bar(x_c + offset, cvals, width=w, color=col_hex, alpha=0.9, label=lbl)
+                ax_e.bar(x_e + offset, evals, width=w, color=col_hex, alpha=0.9, label=lbl)
+
+            # Plot P(d) baseline reference markers on Pearson AUC & Spearman AUC
+            for sp, sp_col in (("Human", "#555555"), ("Mouse", "#888888")):
+                sub = completed[completed["Species"].str.startswith(sp)]
+                if not sub.empty and pd.notna(sub.iloc[0]["Baseline_Pearson_AUC"]):
+                    bp = float(sub.iloc[0]["Baseline_Pearson_AUC"])
+                    bs = float(sub.iloc[0]["Baseline_Spearman_AUC"])
+                    ax_c.hlines(bp, -0.4, 0.4, colors=sp_col, linestyles="--", lw=1.4, label=f"{sp} P(d) P_AUC={bp:.3f}")
+                    ax_c.hlines(bs, 0.6, 1.4, colors=sp_col, linestyles=":", lw=1.4)
+
+            ax_c.set_xticks(x_c)
+            ax_c.set_xticklabels([lbl for _, lbl in corr_cols], fontsize=9.5, rotation=15)
+            ax_c.set_ylabel("Skor")
+            ax_c.set_title("2×2 Korelasyon & Yapısal Benzerlik (Yüksek = İyi)", fontsize=11, fontweight="bold")
+            ax_c.grid(True, axis="y", alpha=0.3)
+            ax_c.legend(fontsize=8.5, ncol=2)
+
+            ax_e.set_xticks(x_e)
+            ax_e.set_xticklabels([lbl for _, lbl in err_cols], fontsize=9.5)
+            ax_e.set_ylabel("Hata (raw)")
+            ax_e.set_title("2×2 Hata Metrikleri (Düşük = İyi)", fontsize=11, fontweight="bold")
+            ax_e.grid(True, axis="y", alpha=0.3)
+            ax_e.legend(fontsize=8.5)
+        else:
+            for ax in (ax_c, ax_e):
+                ax.text(0.5, 0.5, "Henüz tamamlanmış senaryo yok", ha="center", va="center", transform=ax.transAxes)
+                ax.set_axis_off()
+        fig_m.suptitle("4 Senaryolu Benchmark Özeti (Human / Mouse × cGAN / Diffusion)", fontsize=12.5, fontweight="bold")
+        plt.tight_layout()
+        cand_m = os.path.join(comp_dir, "comparison_4way_metrics.png")
+        fig_m.savefig(cand_m, dpi=220, bbox_inches="tight")
+        metrics_png = cand_m
+    except Exception as exc:
+        log.warning("Could not generate comparison_4way_metrics.png: %s", str(exc))
+    finally:
+        if fig_m is not None:
+            plt.close(fig_m)
+
+    # Plot 2: 2-Panel Distance-Stratified Curves (Human | Mouse)
+    dist_png = None
+    fig_dc = None
+    try:
+        fig_dc, axes_dc = plt.subplots(1, 2, figsize=(15.0, 5.2))
+        for ax, sp in zip(axes_dc, species_order):
+            ce = curve_by_species.get(sp, {})
+            has_any = False
+            b_sz = ce.get("bin_size", 250000)
+            for mkey, lbl_m, col_m in (("cgan", "cGAN", "#ff7f0e"), ("diffusion", "Diffusion", "#1f77b4")):
+                dc_m = ce.get(mkey)
+                if dc_m is not None:
+                    has_any = True
+                    d_mb = dc_m["distances"] * (b_sz / 1e6)
+                    mp = ~np.isnan(dc_m["pearson"])
+                    ms = ~np.isnan(dc_m["spearman"])
+                    p_auc = ce.get(f"{mkey}_pauc", np.nan)
+                    s_auc = ce.get(f"{mkey}_sauc", np.nan)
+                    if np.any(mp):
+                        ax.plot(d_mb[mp], dc_m["pearson"][mp], "-", color=col_m, lw=2.0, label=f"{lbl_m} r(d) [AUC={p_auc:.3f}]")
+                    if np.any(ms):
+                        ax.plot(d_mb[ms], dc_m["spearman"][ms], "--", color=col_m, lw=1.6, alpha=0.85, label=f"{lbl_m} ρ(d) [AUC={s_auc:.3f}]")
+            if has_any:
+                ax.axhline(0.0, color="#666666", lw=0.9, ls=":")
+                ax.set_xlabel("Genomik Mesafe |i - j| (Mbp)")
+                ax.set_ylabel("Korelasyon (raw)")
+                ax.set_title(f"{species_labels[sp]} — Mesafe Katmanlı Korelasyon", fontsize=11, fontweight="bold")
+                ax.grid(True, alpha=0.3)
+                ax.legend(fontsize=8.5)
+            else:
+                ax.text(0.5, 0.5, f"{species_labels[sp]}\nVeri / Tahmin Bekleniyor", ha="center", va="center", transform=ax.transAxes, fontsize=11)
+                ax.set_title(species_labels[sp], fontsize=11, fontweight="bold")
+                ax.set_xticks([])
+                ax.set_yticks([])
+        fig_dc.suptitle("Türler Arası Mesafe Katmanlı Korelasyon Eğrileri (cGAN vs Diffusion)", fontsize=12.5, fontweight="bold")
+        plt.tight_layout()
+        cand_dc = os.path.join(comp_dir, "comparison_4way_distance_curves.png")
+        fig_dc.savefig(cand_dc, dpi=220, bbox_inches="tight")
+        dist_png = cand_dc
+    except Exception as exc:
+        log.warning("Could not generate comparison_4way_distance_curves.png: %s", str(exc))
+    finally:
+        if fig_dc is not None:
+            plt.close(fig_dc)
+
+    # Plot 3: 2x2 Training / Validation Loss Curves
+    loss_png = None
+    fig_lc = None
+    try:
+        fig_lc, axes_lc = plt.subplots(2, 2, figsize=(13.5, 8.8))
+        for ax, sid in zip(axes_lc.ravel(), scenario_order):
+            dfl = loss_by_scenario.get(sid)
+            srow = summary_rows[sid]
+            ttl = f"{srow['Species'].split()[0]} × {srow['Model']} ({sid})"
+            if dfl is not None and not dfl.empty and "epoch" in dfl.columns:
+                tr_col = "train_total" if ("train_total" in dfl.columns and not dfl["train_total"].isna().all()) else "train_gen_total"
+                va_col = "val_total" if ("val_total" in dfl.columns and not dfl["val_total"].isna().all()) else "val_gen_total"
+                if tr_col in dfl.columns:
+                    ax.plot(dfl["epoch"], dfl[tr_col], "-", color="#1f77b4", lw=1.8, label="Train")
+                if va_col in dfl.columns:
+                    ax.plot(dfl["epoch"], dfl[va_col], "--", color="#d62728", lw=1.8, label="Val")
+                ax.set_xlabel("Epoch")
+                ax.set_ylabel("Total Loss")
+                ax.set_title(ttl, fontsize=10.5, fontweight="bold")
+                ax.grid(True, alpha=0.3)
+                ax.legend(fontsize=8.5)
+            else:
+                ax.text(0.5, 0.5, f"Kayıp verisi yok\n({srow['Status']})", ha="center", va="center", transform=ax.transAxes, fontsize=10)
+                ax.set_title(ttl, fontsize=10.5, fontweight="bold")
+                ax.set_xticks([])
+                ax.set_yticks([])
+        fig_lc.suptitle("2×2 Eğitim & Doğrulama Kayıp Yakınsaması", fontsize=12.5, fontweight="bold")
+        plt.tight_layout()
+        cand_lc = os.path.join(comp_dir, "comparison_4way_loss_curves.png")
+        fig_lc.savefig(cand_lc, dpi=220, bbox_inches="tight")
+        loss_png = cand_lc
+    except Exception as exc:
+        log.warning("Could not generate comparison_4way_loss_curves.png: %s", str(exc))
+    finally:
+        if fig_lc is not None:
+            plt.close(fig_lc)
+
+    # Markdown Summary Report
+    report_md = os.path.join(comp_dir, "benchmark_4way_report.md")
+    lines = [
+        "# 4 Senaryolu (İnsan / Fare × cGAN / Difüzyon) Benchmark Raporu",
+        "",
+        "## 1. 2×2 Özet Sonuç Tablosu",
+        "",
+    ]
+    display_cols = [
+        "Scenario", "Species", "Model", "Status", "FeatureSet", "N_Features",
+        "N_Test_Chroms", "Fair_Within_Species", "Pearson_AUC_mean", "Spearman_AUC_mean",
+        "DistStrat_Pearson_raw_mean", "MAE_raw_mean", "SSIM_log1p_mean",
+        "Baseline_Pearson_AUC", "Delta_Diff_minus_cGAN_Pearson_AUC",
+    ]
+    df_disp = df_summary[[c for c in display_cols if c in df_summary.columns]].copy()
+    hdr = "| " + " | ".join(df_disp.columns) + " |"
+    sep = "| " + " | ".join(["---"] * len(df_disp.columns)) + " |"
+    lines.extend([hdr, sep])
+    for _, r in df_disp.iterrows():
+        cells = []
+        for col in df_disp.columns:
+            v = r[col]
+            if isinstance(v, float):
+                cells.append("N/A" if np.isnan(v) else (f"{v:.4f}" if abs(v) < 100 else f"{v:.1f}"))
+            else:
+                cells.append(str(v))
+        lines.append("| " + " | ".join(cells) + " |")
+
+    lines.extend(["", "## 2. Tür İçi Adil Kıyaslama & Kazanan Analizi", ""])
+    for sp in species_order:
+        if sp in within_species:
+            fa = within_species[sp]["fairness_audit"]
+            sm = within_species[sp]["summary_metrics"]
+            winner = "Diffusion" if sm["delta_pearson_auc"] >= 0 else "cGAN"
+            lines.append(
+                f"- **{species_labels[sp]}**: `fair_comparison={fa['fair_comparison']}`, "
+                f"Test Kromozomları={fa['evaluated_chromosomes']}, "
+                f"cGAN Pearson AUC={sm['cgan_pearson_auc']:.4f}, "
+                f"Diffusion Pearson AUC={sm['diffusion_pearson_auc']:.4f}, "
+                f"Δ(Diff - cGAN)={sm['delta_pearson_auc']:+.4f} → Kazanan: **{winner}**"
+            )
+            if fa["warnings"]:
+                lines.append(f"  - Uyarılar: {'; '.join(fa['warnings'])}")
+        else:
+            lines.append(f"- **{species_labels[sp]}**: Tam ikili kıyaslama yapılmadı (veri veya diğer model eksik).")
+
+    lines.extend([
+        "",
+        "## 3. Veri & Metodoloji Notu",
+        "- İnsan hedef matrisi (RNAInter GRCh38) ve fare hedef matrisi (mm10) içinde deneysel kayıtların yanı sıra hesaplamalı tahmin kayıtları bulunabilir; sonuçlar bu kapsamda yorumlanmalıdır.",
+        "- Tür içi kıyaslamalar (`comparison_human/`, `comparison_mouse/`) birebir aynı kromozom kesişimi ve adil konfigürasyon denetimi (`fairness_audit.json`) altında üretilmiştir.",
+        "",
+        "## 4. Çıktı Dosyaları",
+        f"- Özet CSV: `{summary_csv}`",
+        f"- Özet JSON: `{summary_json}`",
+        f"- 2×2 Metrik Grafiği: `{metrics_png}`",
+        f"- 2-Panelli Mesafe Eğrileri: `{dist_png}`",
+        f"- 2×2 Kayıp Eğrileri: `{loss_png}`",
+        "",
+    ])
+    with open(report_md, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+
+    return {
+        "summary_df": df_summary,
+        "within_species": within_species,
+        "files": {
+            "summary_csv": summary_csv,
+            "summary_json": summary_json,
+            "metrics_png": metrics_png,
+            "distance_curves_png": dist_png,
+            "loss_curves_png": loss_png,
+            "report_md": report_md,
         },
     }
 

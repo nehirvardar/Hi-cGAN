@@ -21,7 +21,10 @@ def parse_arguments(args=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--trainedModel", "-trm", required=False,
                         type=str,
-                        help="Trained Diffusion Denoiser model to predict from (or directory containing denoiser_best.keras)")
+                        help="Trained model checkpoint or training output directory containing denoiser_best.keras / generator_best.keras")
+    parser.add_argument("--modelType", "-mt", required=False,
+                        type=str, choices=["cgan", "diffusion"], default=None,
+                        help="Model family ('cgan' or 'diffusion'). Auto-detected from hicgan_metadata.pkl or checkpoint filename when omitted.")
     parser.add_argument("--dataDir", "-d", required=False,
                         type=str, default=None,
                         help="Directory containing ground-truth/reference .npz matrices (used for chromosome bin sizes and --runEval).")
@@ -46,6 +49,15 @@ def parse_arguments(args=None):
                         type=str, default=None,
                         help="Feature subset preset or comma-separated sheet/column names when --inputMode is 'feature_pack' "
                              "(defaults to the featureSet stored in hicgan_metadata.pkl, or 'representative').")
+    parser.add_argument("--includeIndicators", dest="includeIndicators",
+                        action="store_true", default=None,
+                        help="Include binary indicator channels in feature_pack mode (auto-loaded from hicgan_metadata.pkl when omitted).")
+    parser.add_argument("--noIndicators", dest="includeIndicators",
+                        action="store_false",
+                        help="Exclude binary indicator channels in feature_pack mode.")
+    parser.add_argument("--excludeFeatures", required=False,
+                        type=str, default=None,
+                        help="Comma-separated feature column or sheet names to exclude (auto-loaded from hicgan_metadata.pkl when omitted).")
     parser.add_argument("--usePairFeatures", "-upf", dest="usePairFeatures",
                         action="store_true", default=None,
                         help="Include 2D kmer7_revcomp_cosine from pair_features.xlsx when --inputMode is 'feature_pack'.")
@@ -169,7 +181,8 @@ def createDataContainer(pChromNameList, pOutputFolder, pChromatinFolder, pBinSiz
                         includedRegions=None, inputMode="random2d", windowMode="diagonal", gridStride=None,
                         chromSizesPath=None, randomSeed=42,
                         flankPadChromosomes=None, flankPadMaxBins=None, flankPadMinRatio=None,
-                        featureSet="representative", usePairFeatures=True):
+                        featureSet="representative", usePairFeatures=True,
+                        includeIndicators=False, excludeFeatures=None):
     
     containerCls = dataContainer.DataContainer
     testdataContainerList = []
@@ -210,6 +223,8 @@ def createDataContainer(pChromNameList, pOutputFolder, pChromatinFolder, pBinSiz
                 flankPadMinRatio=flankPadMinRatio,
                 featureSet=featureSet,
                 usePairFeatures=usePairFeatures,
+                includeIndicators=includeIndicators,
+                excludeFeatures=excludeFeatures,
             )
         )
     effectiveFlanking = 0 if inputMode == "random2d" else flankingsize
@@ -228,6 +243,8 @@ def createDataContainer(pChromNameList, pOutputFolder, pChromatinFolder, pBinSiz
         "flankPadMinRatio": flankPadMinRatio,
         "featureSet": featureSet,
         "usePairFeatures": usePairFeatures,
+        "includeIndicators": includeIndicators,
+        "excludeFeatures": excludeFeatures,
     }
     if len(testdataContainerList) == 0:
         msg = "Exiting. No data found"
@@ -298,7 +315,7 @@ def createDataContainer(pChromNameList, pOutputFolder, pChromatinFolder, pBinSiz
         windowCoordsList,
     )
 
-def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromosomes, pOutputFolder, pMultiplier, pBinSize, pBatchSize, pWindowSize, pMatrixOutputName, pParameterOutputFile, pSaveMemory=False, pNumberOfBatches=20, pScope=None, pMode="all", pIncludeRegions=None, pTargetValueRange=None, pRebuildProcesses=0, pInputMode=None, pWindowMode="grid", pGridStride=16, pChromSizesPath=None, pSeed=42, pLogTransformTarget=False, pNpzOutputFolder=None, pFlankPadChromosomes=None, pFlankPadMaxBins=None, pFlankPadMinRatio=None, pFeatureSet=None, pUsePairFeatures=None, pDataDir=None, pSplitFile=None, pSplit="test", pBlendMode=None, pRunEval=False, pGtDir=None, pTimesteps=None, pSampleSteps=None):
+def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromosomes, pOutputFolder, pMultiplier, pBinSize, pBatchSize, pWindowSize, pMatrixOutputName, pParameterOutputFile, pSaveMemory=False, pNumberOfBatches=20, pScope=None, pMode="all", pIncludeRegions=None, pTargetValueRange=None, pRebuildProcesses=0, pInputMode=None, pWindowMode="grid", pGridStride=16, pChromSizesPath=None, pSeed=42, pLogTransformTarget=False, pNpzOutputFolder=None, pFlankPadChromosomes=None, pFlankPadMaxBins=None, pFlankPadMinRatio=None, pFeatureSet=None, pUsePairFeatures=None, pDataDir=None, pSplitFile=None, pSplit="test", pBlendMode=None, pRunEval=False, pGtDir=None, pTimesteps=None, pSampleSteps=None, pModelType=None, pIncludeIndicators=None, pExcludeFeatures=None):
     trainedmodel = pTrainedModel
     predictionChromosomesFolders = pPredictionChromosomesFolders
     predictionChromosomes = pPredictionChromosomes
@@ -307,6 +324,13 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
     binSize = pBinSize if pBinSize is not None else 250000
     batchSize = pBatchSize
     windowSize = pWindowSize if pWindowSize is not None else 64
+
+    if pDataDir is not None and not os.path.exists(pDataDir):
+        raise FileNotFoundError(f"Explicitly provided --dataDir does not exist: {pDataDir}")
+    if pGtDir is not None and not os.path.exists(pGtDir):
+        raise FileNotFoundError(f"Explicitly provided --gtDir does not exist: {pGtDir}")
+    if pSplitFile is not None and not os.path.exists(pSplitFile):
+        raise FileNotFoundError(f"Explicitly provided --splitFile does not exist: {pSplitFile}")
 
     os.makedirs(outputFolder, exist_ok=True)
     utils.configureLogging(os.path.join(outputFolder, "predict.log"))
@@ -327,22 +351,63 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
     if isinstance(preloaded_vars, dict):
         if not trainedmodel and preloaded_vars.get("trainedmodel"):
             trainedmodel = preloaded_vars.get("trainedmodel")
+        if pModelType is None and preloaded_vars.get("modelType"):
+            pModelType = preloaded_vars.get("modelType")
         if not predictionChromosomes and preloaded_vars.get("chromNameList"):
             predictionChromosomes = list(preloaded_vars.get("chromNameList"))
         if pBlendMode is None and preloaded_vars.get("blendMode"):
             pBlendMode = preloaded_vars.get("blendMode")
         if not pLogTransformTarget and preloaded_vars.get("logTransformTarget"):
             pLogTransformTarget = bool(preloaded_vars.get("logTransformTarget"))
-        if preloaded_vars.get("binSize") is not None and pBinSize is None:
+        if pBinSize is None and preloaded_vars.get("binSize") is not None:
             binSize = int(preloaded_vars["binSize"])
-        if preloaded_vars.get("windowSize") is not None and pWindowSize is None:
+        if pWindowSize is None and preloaded_vars.get("windowSize") is not None:
             windowSize = int(preloaded_vars["windowSize"])
 
+    meta_obj = None
+    if trainedmodel:
+        meta_dir = os.path.abspath(trainedmodel) if os.path.isdir(trainedmodel) else os.path.dirname(os.path.abspath(trainedmodel))
+        candidateMeta = os.path.join(meta_dir, "hicgan_metadata.pkl")
+        if os.path.exists(candidateMeta):
+            try:
+                with open(candidateMeta, "rb") as mf:
+                    loaded_m = pickle.load(mf)
+                if isinstance(loaded_m, dict):
+                    meta_obj = loaded_m
+            except Exception as exc:
+                log.debug("Could not read metadata from %s: %s", candidateMeta, str(exc))
+
+    resolvedModelType = str(pModelType).strip().lower() if pModelType else None
+    if resolvedModelType is None and isinstance(meta_obj, dict) and meta_obj.get("modelType"):
+        resolvedModelType = str(meta_obj["modelType"]).strip().lower()
+    if resolvedModelType is None and trainedmodel:
+        if os.path.isfile(trainedmodel):
+            bname = os.path.basename(trainedmodel).lower()
+            if "generator" in bname:
+                resolvedModelType = "cgan"
+            elif "denoiser" in bname:
+                resolvedModelType = "diffusion"
+        elif os.path.isdir(trainedmodel):
+            has_gen = any(os.path.exists(os.path.join(trainedmodel, f)) for f in ("generator_best.keras", "generator_final.keras"))
+            has_den = any(os.path.exists(os.path.join(trainedmodel, f)) for f in ("denoiser_best.keras", "denoiser_final.keras"))
+            if has_gen and not has_den:
+                resolvedModelType = "cgan"
+    if resolvedModelType is None:
+        resolvedModelType = "diffusion"
+
     if trainedmodel and os.path.isdir(trainedmodel):
-        for cand_name in ("denoiser_best.keras", "denoiser_final.keras", "generator_best.keras", "generator_final.keras"):
+        if resolvedModelType == "cgan":
+            cand_order = ("generator_best.keras", "generator_final.keras", "denoiser_best.keras", "denoiser_final.keras")
+        else:
+            cand_order = ("denoiser_best.keras", "denoiser_final.keras", "generator_best.keras", "generator_final.keras")
+        for cand_name in cand_order:
             cand_p = os.path.join(trainedmodel, cand_name)
             if os.path.exists(cand_p):
                 trainedmodel = cand_p
+                if "generator" in cand_name:
+                    resolvedModelType = "cgan"
+                elif "denoiser" in cand_name:
+                    resolvedModelType = "diffusion"
                 break
 
     blendMode = pBlendMode or "raised_cosine_peak"
@@ -367,9 +432,12 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
                 predictionChromosomes = splits_map.get(split_key, splits_map["test"])
             log.info("[PREDICT-SPLIT] Loaded %s chromosomes from %s: %s", split_key, resolved_split, predictionChromosomes)
 
-    # Resolve chromSizesPath / dataDir
+    # Resolve chromSizesPath / dataDir (do NOT fall back to human defaults when explicit dataDir/gtDir were supplied)
     if pChromSizesPath is None:
-        data_candidates = [pDataDir, pGtDir, "hicgan/data/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"]
+        if pDataDir is not None or pGtDir is not None:
+            data_candidates = [pDataDir, pGtDir]
+        else:
+            data_candidates = ["hicgan/data/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"]
         pChromSizesPath = next((p for p in data_candidates if p and os.path.exists(p)), None)
 
     # Auto-resolve feature_pack directory when predictionChromosomesFolders is omitted and inputMode is not random2d
@@ -393,47 +461,51 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
     logTransformTarget = bool(pLogTransformTarget)
     featureSet = pFeatureSet
     usePairFeatures = pUsePairFeatures
+    includeIndicators = pIncludeIndicators
+    excludeFeatures = pExcludeFeatures
 
-    # Auto-detect flank padding & feature_pack settings from hicgan_metadata.pkl next to trainedModel
-    if trainedmodel:
-        candidateMeta = os.path.join(os.path.dirname(os.path.abspath(trainedmodel)), "hicgan_metadata.pkl")
-        if os.path.exists(candidateMeta):
-            try:
-                with open(candidateMeta, "rb") as mf:
-                    meta_obj = pickle.load(mf)
-                if isinstance(meta_obj, dict):
-                    if pFlankPadChromosomes is None and pFlankPadMaxBins is None and pFlankPadMinRatio is None:
-                        pFlankPadChromosomes = meta_obj.get("flankPadChromosomes")
-                        pFlankPadMaxBins = meta_obj.get("flankPadMaxBins")
-                        pFlankPadMinRatio = meta_obj.get("flankPadMinRatio")
-                        if any(x is not None for x in (pFlankPadChromosomes, pFlankPadMaxBins, pFlankPadMinRatio)):
-                            log.info(
-                                "[PREDICT-FLANK-PAD] Auto-loaded flank padding config from %s: "
-                                "flankPadChromosomes=%s, flankPadMaxBins=%s, flankPadMinRatio=%s",
-                                candidateMeta, str(pFlankPadChromosomes), str(pFlankPadMaxBins), str(pFlankPadMinRatio)
-                            )
-                    if featureSet is None and meta_obj.get("featureSet") is not None:
-                        featureSet = meta_obj.get("featureSet")
-                    if usePairFeatures is None and meta_obj.get("usePairFeatures") is not None:
-                        usePairFeatures = bool(meta_obj.get("usePairFeatures"))
-                    if pTimesteps is None and meta_obj.get("timesteps") is not None:
-                        pTimesteps = int(meta_obj.get("timesteps"))
-                    if pSampleSteps is None and meta_obj.get("sampleSteps") is not None:
-                        pSampleSteps = int(meta_obj.get("sampleSteps"))
-            except Exception as exc:
-                log.debug("Could not read metadata from %s: %s", candidateMeta, str(exc))
+    # Auto-detect flank padding & feature_pack settings from hicgan_metadata.pkl
+    if isinstance(meta_obj, dict):
+        if pFlankPadChromosomes is None and pFlankPadMaxBins is None and pFlankPadMinRatio is None:
+            pFlankPadChromosomes = meta_obj.get("flankPadChromosomes")
+            pFlankPadMaxBins = meta_obj.get("flankPadMaxBins")
+            pFlankPadMinRatio = meta_obj.get("flankPadMinRatio")
+            if any(x is not None for x in (pFlankPadChromosomes, pFlankPadMaxBins, pFlankPadMinRatio)):
+                log.info(
+                    "[PREDICT-FLANK-PAD] Auto-loaded flank padding config from metadata: "
+                    "flankPadChromosomes=%s, flankPadMaxBins=%s, flankPadMinRatio=%s",
+                    str(pFlankPadChromosomes), str(pFlankPadMaxBins), str(pFlankPadMinRatio)
+                )
+        if featureSet is None and meta_obj.get("featureSet") is not None:
+            featureSet = meta_obj.get("featureSet")
+        if usePairFeatures is None and meta_obj.get("usePairFeatures") is not None:
+            usePairFeatures = bool(meta_obj.get("usePairFeatures"))
+        if includeIndicators is None and "includeIndicators" in meta_obj:
+            includeIndicators = bool(meta_obj.get("includeIndicators"))
+        if excludeFeatures is None and meta_obj.get("excludeFeatures") is not None:
+            excludeFeatures = meta_obj.get("excludeFeatures")
+        if pTimesteps is None and meta_obj.get("timesteps") is not None:
+            pTimesteps = int(meta_obj.get("timesteps"))
+        if pSampleSteps is None and meta_obj.get("sampleSteps") is not None:
+            pSampleSteps = int(meta_obj.get("sampleSteps"))
 
     rawTargetMode = False
     resolvedTimesteps = int(pTimesteps) if pTimesteps is not None else 1000
     resolvedSampleSteps = int(pSampleSteps) if pSampleSteps is not None else 25
 
-    if meta_obj_ref := (locals().get("meta_obj") if isinstance(locals().get("meta_obj"), dict) else None):
-        rawTargetMode = bool(meta_obj_ref.get("rawTargetMode", False) or (meta_obj_ref.get("targetNorm") == "none"))
+    if isinstance(meta_obj, dict):
+        rawTargetMode = bool(meta_obj.get("rawTargetMode", False) or (meta_obj.get("targetNorm") == "none"))
 
     if pFlankPadChromosomes is None and pFlankPadMaxBins is None and pFlankPadMinRatio is None:
         pFlankPadChromosomes = ["all"]
     if featureSet is None:
         featureSet = "representative"
+    if includeIndicators is None:
+        # Preserve legacy Phase 1/2 checkpoint compatibility when metadata omitted the key
+        includeIndicators = bool(isinstance(meta_obj, dict))
+    else:
+        includeIndicators = bool(includeIndicators)
+    excludeFeatures = featurePack.parse_exclude_features(excludeFeatures)
     if usePairFeatures is None:
         usePairFeatures = (inputMode == "feature_pack")
     else:
@@ -492,9 +564,10 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
     flankingsize = 0 if inputMode == "random2d" else windowSize
 
     log.info(
-        "[PREDICT-SETUP] inputMode=%s, windowMode=%s, gridStride=%s, windowSize=%d, flankingSize=%d, "
-        "featureSet=%s, usePairFeatures=%s, binSize=%d, mode=%s, seed=%d",
-        inputMode, windowMode, str(pGridStride), windowSize, flankingsize, featureSet, str(usePairFeatures), binSize, pMode, pSeed
+        "[PREDICT-SETUP] modelType=%s, inputMode=%s, windowMode=%s, gridStride=%s, windowSize=%d, flankingSize=%d, "
+        "featureSet=%s, includeIndicators=%s, excludeFeatures=%s, usePairFeatures=%s, binSize=%d, mode=%s, seed=%d",
+        resolvedModelType, inputMode, windowMode, str(pGridStride), windowSize, flankingsize,
+        featureSet, str(includeIndicators), str(excludeFeatures), str(usePairFeatures), binSize, pMode, pSeed
     )
 
     paramDict = locals().copy()
@@ -541,6 +614,8 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
             flankPadMinRatio=pFlankPadMinRatio,
             featureSet=featureSet,
             usePairFeatures=usePairFeatures,
+            includeIndicators=includeIndicators,
+            excludeFeatures=excludeFeatures,
         )
         if pMode == "create-data":
             save_vars = {
@@ -560,7 +635,10 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
                 "inputMode": inputMode,
                 "windowMode": windowMode,
                 "featureSet": featureSet,
+                "includeIndicators": includeIndicators,
+                "excludeFeatures": excludeFeatures,
                 "usePairFeatures": usePairFeatures,
+                "modelType": resolvedModelType,
                 "targetValueRange": targetValueRange,
                 "logTransformTarget": logTransformTarget,
                 "blendMode": blendMode,
@@ -594,7 +672,13 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
         inputMode = loaded_vars.get("inputMode", inputMode)
         windowMode = loaded_vars.get("windowMode", windowMode)
         featureSet = loaded_vars.get("featureSet", featureSet)
+        if "includeIndicators" in loaded_vars and pIncludeIndicators is None:
+            includeIndicators = bool(loaded_vars["includeIndicators"])
+        if "excludeFeatures" in loaded_vars and pExcludeFeatures is None:
+            excludeFeatures = featurePack.parse_exclude_features(loaded_vars["excludeFeatures"])
         usePairFeatures = loaded_vars.get("usePairFeatures", usePairFeatures)
+        if "modelType" in loaded_vars and pModelType is None:
+            resolvedModelType = str(loaded_vars["modelType"]).lower()
         if "windowSize" in loaded_vars and loaded_vars["windowSize"] is not None:
             windowSize = int(loaded_vars["windowSize"])
         if "binSize" in loaded_vars and loaded_vars["binSize"] is not None:
@@ -615,7 +699,8 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
                 stored_shape = sf_dict["factorData"]["shape"]
                 if len(stored_shape) >= 2:
                     nr_factors = int(stored_shape[1])
-        trained_GAN = hicGAN.HiCGAN(
+        trained_GAN = hicGAN.create_model(
+            model_type=resolvedModelType,
             log_dir=outputFolder,
             number_factors=nr_factors,
             timesteps=resolvedTimesteps,
@@ -627,7 +712,10 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
             use_pair_features=bool(usePairFeatures) and (inputMode == "feature_pack"),
             raw_target_mode=rawTargetMode,
         )
-        trained_GAN.load_denoiser(trainedModelPath=trainedmodel)
+        if resolvedModelType == "cgan":
+            trained_GAN.loadGenerator(trainedModelPath=trainedmodel)
+        else:
+            trained_GAN.load_denoiser(trainedModelPath=trainedmodel)
         predictionFiles = []
         predictedChroms = []
 
@@ -818,6 +906,11 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
             "bandStarts": bandStarts if useBand else None,
             "inputMode": inputMode,
             "windowMode": windowMode,
+            "featureSet": featureSet,
+            "includeIndicators": includeIndicators,
+            "excludeFeatures": excludeFeatures,
+            "usePairFeatures": usePairFeatures,
+            "modelType": resolvedModelType,
             "targetValueRange": targetValueRange,
             "rawTargetMode": rawTargetMode,
             "logTransformTarget": logTransformTarget,
@@ -911,6 +1004,8 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
                     chromatin_dir=predictionChromosomesFolders,
                     feature_set=featureSet,
                     use_pair_features=bool(usePairFeatures),
+                    include_indicators=bool(includeIndicators),
+                    exclude_features=excludeFeatures,
                 )
             return
 
@@ -1050,6 +1145,8 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
                 chromatin_dir=predictionChromosomesFolders,
                 feature_set=featureSet,
                 use_pair_features=bool(usePairFeatures),
+                include_indicators=bool(includeIndicators),
+                exclude_features=excludeFeatures,
             )
 
 
@@ -1064,8 +1161,13 @@ def _run_unified_eval(
     chromatin_dir=None,
     feature_set="representative",
     use_pair_features=True,
+    include_indicators=False,
+    exclude_features=None,
 ):
-    gt_candidates = [pGtDir, pDataDir, pChromSizesPath, "hicgan/data/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"]
+    if pGtDir is not None or pDataDir is not None:
+        gt_candidates = [pGtDir, pDataDir]
+    else:
+        gt_candidates = [pChromSizesPath, "hicgan/data/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"]
     resolved_gt = next((p for p in gt_candidates if p and os.path.exists(p) and utils.isNpzMatrixSource(p)), None)
     if resolved_gt is None:
         log.warning("[EVAL] Ground-truth .npz directory not found; skipping --runEval.")
@@ -1079,11 +1181,13 @@ def _run_unified_eval(
         chroms=chromNameList,
         eval_out_dir=eval_out_dir,
         bin_size=binSize,
-        run_name=os.path.basename(os.path.normpath(outputFolder)) or "rna-diffusion-clean",
+        run_name=os.path.basename(os.path.normpath(outputFolder)) or "rna-benchmark-4way",
         make_plots=True,
         chromatin_dir=chromatin_dir,
         feature_set=feature_set,
         use_pair_features=use_pair_features,
+        include_indicators=include_indicators,
+        exclude_features=exclude_features,
     )
     if not df_scorecard.empty:
         print("\n=== UNIFIED EVALUATION SCORECARD ===", flush=True)
@@ -1149,7 +1253,10 @@ def main(args=None):
         pRunEval=args.runEval,
         pGtDir=args.gtDir,
         pTimesteps=args.timesteps,
-        pSampleSteps=args.sampleSteps)
+        pSampleSteps=args.sampleSteps,
+        pModelType=args.modelType,
+        pIncludeIndicators=args.includeIndicators,
+        pExcludeFeatures=args.excludeFeatures)
 
 
 if __name__ == "__main__":

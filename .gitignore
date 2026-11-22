@@ -19,6 +19,7 @@ downloads/
 eggs/
 .eggs/
 lib/
+!hicgan/lib/
 lib64/
 parts/
 sdist/

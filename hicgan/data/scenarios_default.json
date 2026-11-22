@@ -1,0 +1,60 @@
+{
+  "defaults": {
+    "binSize": 250000,
+    "windowSize": 64,
+    "gridStride": 16,
+    "windowMode": "grid",
+    "inputMode": "feature_pack",
+    "featureSet": "core_shared",
+    "includeIndicators": false,
+    "usePairFeatures": true,
+    "excludeFeatures": [],
+    "targetNorm": "p99_log10",
+    "logpNorm": true,
+    "flankPadChromosomes": ["all"],
+    "blendMode": "raised_cosine_peak",
+    "epochs": 50,
+    "batchSize": 16,
+    "dropout": 0.5,
+    "earlyStoppingPatience": 10,
+    "plotFrequency": 10,
+    "seed": 42,
+    "keepTFRecords": true
+  },
+  "species": {
+    "human": {
+      "label": "Human (GRCh38)",
+      "dataDir": "hicgan/data/rna_gt",
+      "chromatinDir": "data/feature_pack",
+      "splitFile": "hicgan/data/splits.txt",
+      "binSize": 250000
+    },
+    "mouse": {
+      "label": "Mouse (mm10)",
+      "dataDir": "data/mouse/rna_gt",
+      "chromatinDir": "data/mouse/feature_pack",
+      "splitFile": "hicgan/data/splits_mouse.txt",
+      "binSize": 250000
+    }
+  },
+  "models": {
+    "cgan": {
+      "modelType": "cgan",
+      "learningRate": 2e-5,
+      "learningRateDiscriminator": 1e-6,
+      "lossMode": "current",
+      "lossWeightDiscriminator": 0.5,
+      "lossWeightAdversarial": 1.0,
+      "lossWeightTV": 1e-10,
+      "beta1": 0.5
+    },
+    "diffusion": {
+      "modelType": "diffusion",
+      "learningRate": 2e-5,
+      "lossMode": "current",
+      "timesteps": 1000,
+      "sampleSteps": 25,
+      "beta1": 0.5
+    }
+  }
+}

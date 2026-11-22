@@ -20,7 +20,8 @@ class DataContainer():
                  inputMode=None, numBins=None, randomSeed=None,
                  flankPadChromosomes="all", flankPadMaxBins=None, flankPadMinRatio=None,
                  featureSet="representative", usePairFeatures=True,
-                 filterEmptyWindows=True):
+                 filterEmptyWindows=True,
+                 includeIndicators=False, excludeFeatures=None):
         self.chromosome = str(chromosome)
         self.matrixFilePath = matrixFilePath
         self.chromatinFolder = chromatinFolder
@@ -37,6 +38,8 @@ class DataContainer():
                 self.inputMode = "feature_pack"
         self.featureSet = featureSet if featureSet is not None else "representative"
         self.usePairFeatures = bool(usePairFeatures)
+        self.includeIndicators = bool(includeIndicators)
+        self.excludeFeatures = featurePack.parse_exclude_features(excludeFeatures)
         self.FactorDataArray = None
         self.SparsePairMatrix = None
         self.RandomMatrix2D = None
@@ -125,6 +128,8 @@ class DataContainer():
                 pChrom=self.chromosome,
                 pFeatureSet=self.featureSet,
                 pNumBins=target_bins,
+                pIncludeIndicators=self.includeIndicators,
+                pExcludeFeatures=self.excludeFeatures,
             )
             nr_bins = int(feat_arr.shape[0])
             self.FactorDataArray = feat_arr
@@ -155,7 +160,8 @@ class DataContainer():
             )
             msg = (
                 f"[FEATURE-PACK] Chromosome {self.chromosome}: loaded {base_factors} 1D bin features "
-                f"(featureSet='{self.featureSet}', bins={nr_bins}) {pair_info} -> total input channels={self.nr_factors}"
+                f"(featureSet='{self.featureSet}', includeIndicators={self.includeIndicators}, "
+                f"excludeFeatures={self.excludeFeatures}, bins={nr_bins}) {pair_info} -> total input channels={self.nr_factors}"
             )
             log.info(msg)
             print(msg, flush=True)
@@ -538,7 +544,8 @@ class DataContainer():
                  targetValueRange=None, inputMode=None, windowMode="diagonal", gridStride=None,
                  padShortChromosomes=True, logTransformTarget=False, randomSeed=None,
                  flankPadChromosomes=None, flankPadMaxBins=None, flankPadMinRatio=None,
-                 featureSet=None, usePairFeatures=None, filterEmptyWindows=None):
+                 featureSet=None, usePairFeatures=None, filterEmptyWindows=None,
+                 includeIndicators=None, excludeFeatures=None):
         if not isinstance(windowSize, int):
             msg = "windowSize must be integer"
             raise TypeError(msg)
@@ -552,6 +559,10 @@ class DataContainer():
             self.usePairFeatures = bool(usePairFeatures)
         if filterEmptyWindows is not None:
             self.filterEmptyWindows = bool(filterEmptyWindows)
+        if includeIndicators is not None:
+            self.includeIndicators = bool(includeIndicators)
+        if excludeFeatures is not None:
+            self.excludeFeatures = featurePack.parse_exclude_features(excludeFeatures)
         if randomSeed is not None:
             self.randomSeed = randomSeed
         if flankPadChromosomes is not None:
