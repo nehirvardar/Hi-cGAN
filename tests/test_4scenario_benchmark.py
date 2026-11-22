@@ -431,6 +431,9 @@ class TestFourScenarioBenchmark(unittest.TestCase):
         self.assertEqual(len(df_sum), 4)
         self.assertEqual(list(df_sum["Status"]), ["completed"] * 4)
         self.assertTrue(df_sum["Fair_Within_Species"].all())
+        for tad_col in ("TAD_Pearson_mean", "TAD_MSE_mean", "Delta_Diff_minus_cGAN_TAD_Pearson", "Delta_Diff_minus_cGAN_TAD_MSE"):
+            self.assertIn(tad_col, df_sum.columns)
+            self.assertFalse(df_sum[tad_col].isna().any(), f"Unexpected NaN in {tad_col}")
 
         # 2) Partial benchmark with --skipMissingData when mouse directory does not exist
         partial_root = os.path.join(self.tmp_root, "partial_4way")

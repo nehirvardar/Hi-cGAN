@@ -73,6 +73,46 @@ def compute_cosine_similarity(vec1: np.ndarray, vec2: np.ndarray) -> float:
     return float(np.dot(u, v) / (norm_u * norm_v))
 
 
+def compute_tad_metrics(gt_dense_raw: np.ndarray, pred_dense_raw: np.ndarray, diamond_size: int = 6) -> dict:
+    """
+    Compute TAD Insulation Score profile using the diamond window average along the main diagonal
+    (matching `utils.getDiamondIndices` / `utils.computeScore`) and return:
+      - `tad_pearson`: Pearson correlation r between GT and Predicted TAD insulation profiles
+      - `tad_mse`: Mean Squared Error between GT and Predicted TAD insulation profiles (`TAD_score_MSE`)
+    """
+    from . import utils
+
+    gt_raw = np.maximum(np.asarray(gt_dense_raw, dtype=np.float64), 0.0)
+    pred_raw = np.maximum(np.asarray(pred_dense_raw, dtype=np.float64), 0.0)
+    n = int(gt_raw.shape[0])
+    w = min(int(diamond_size), (n - 2) // 2)
+    if w < 1 or (n - 2 * w) <= 1:
+        return {
+            "tad_pearson": float("nan"),
+            "tad_mse": float("nan"),
+            "gt_tad_profile": np.array([], dtype=np.float64),
+            "pred_tad_profile": np.array([], dtype=np.float64),
+        }
+
+    row_starts, row_ends, col_starts, col_ends = utils.getDiamondIndices(pMatsize=n, pDiamondsize=w)
+    gt_tad = np.array(
+        [float(np.mean(gt_raw[r0:r1, c0:c1])) for r0, r1, c0, c1 in zip(row_starts, row_ends, col_starts, col_ends)],
+        dtype=np.float64,
+    )
+    pred_tad = np.array(
+        [float(np.mean(pred_raw[r0:r1, c0:c1])) for r0, r1, c0, c1 in zip(row_starts, row_ends, col_starts, col_ends)],
+        dtype=np.float64,
+    )
+    tad_pearson, _ = safe_corr(gt_tad, pred_tad)
+    tad_mse = float(np.mean((gt_tad - pred_tad) ** 2)) if gt_tad.size > 0 else float("nan")
+    return {
+        "tad_pearson": float(tad_pearson),
+        "tad_mse": float(tad_mse),
+        "gt_tad_profile": gt_tad,
+        "pred_tad_profile": pred_tad,
+    }
+
+
 def safe_corr(vec1: np.ndarray, vec2: np.ndarray):
     """Return (pearson_r, spearman_rho), matching pandas/scipy NaN behavior on constant arrays."""
     u = np.asarray(vec1, dtype=np.float64).ravel()
@@ -692,6 +732,11 @@ def evaluate_chromosome_pair(
     psnr_log = compute_psnr(gt_log, pred_log)
     cos_log = compute_cosine_similarity(gt_band_log, pred_band_log)
 
+    # TAD Insulation Score metrics (TAD Pearson r & TAD MSE via utils.getDiamondIndices)
+    tad_res = compute_tad_metrics(gt_raw, pred_raw)
+    tad_pearson = float(tad_res["tad_pearson"])
+    tad_mse = float(tad_res["tad_mse"])
+
     # Binary classification 1: Interaction present (GT > 0)
     y_bin_pos = (gt_triu_raw > 0).astype(np.int32)
     auroc_pos, auprc_pos, f1_pos = compute_binary_classification_metrics(y_bin_pos, pred_triu_log)
@@ -741,6 +786,8 @@ def evaluate_chromosome_pair(
         "Marginal1D_Spearman_log1p": marg_spearman_log,
         "SSIM_log1p": ssim_log,
         "Cosine_log1p": cos_log,
+        "TAD_Pearson": tad_pearson,
+        "TAD_MSE": tad_mse,
         "MAE_raw": mae_raw,
         "MSE_raw": mse_raw,
         "RMSE_raw": rmse_raw,
@@ -1278,6 +1325,8 @@ def build_core_scorecard_df(df_metrics_full: pd.DataFrame) -> pd.DataFrame:
             "Katmanlı Spearman ρ(d) (raw)": float(r.get("DistStrat_Spearman_raw", np.nan)),
             "Band Pearson r (raw)": float(r.get("Pearson_all_raw", np.nan)),
             "Band Spearman ρ (raw)": float(r.get("Spearman_all_raw", np.nan)),
+            "TAD Pearson r": float(r.get("TAD_Pearson", np.nan)),
+            "TAD MSE": float(r.get("TAD_MSE", np.nan)),
             "MAE (raw)": float(r.get("MAE_raw", np.nan)),
             "MSE (raw)": float(r.get("MSE_raw", np.nan)),
             "RMSE (raw)": float(r.get("RMSE_raw", np.nan)),
@@ -1777,6 +1826,8 @@ def compare_runs_leaderboard(
             "Katmanlı Spearman ρ(d) (raw)": float(dfc["DistStrat_Spearman_raw"].mean()),
             "Band Pearson r (raw)": float(dfc["Pearson_all_raw"].mean()),
             "Band Spearman ρ (raw)": float(dfc["Spearman_all_raw"].mean()),
+            "TAD Pearson r": float(dfc["TAD_Pearson"].mean()),
+            "TAD MSE": float(dfc["TAD_MSE"].mean()),
             "MAE (raw)": float(dfc["MAE_raw"].mean()),
             "MSE (raw)": float(dfc["MSE_raw"].mean()),
             "RMSE (raw)": float(dfc["RMSE_raw"].mean()),
@@ -2101,6 +2152,8 @@ def compare_two_models(
         "DistStrat_Spearman_raw",
         "Pearson_all_raw",
         "Spearman_all_raw",
+        "TAD_Pearson",
+        "TAD_MSE",
         "MAE_raw",
         "MSE_raw",
         "RMSE_raw",
@@ -2245,6 +2298,10 @@ def compare_two_models(
     diff_pearson_mean = float(df_d["Pearson_all_raw"].mean())
     cgan_spearman_mean = float(df_c["Spearman_all_raw"].mean())
     diff_spearman_mean = float(df_d["Spearman_all_raw"].mean())
+    cgan_tad_p_mean = float(df_c["TAD_Pearson"].mean())
+    diff_tad_p_mean = float(df_d["TAD_Pearson"].mean())
+    cgan_tad_mse_mean = float(df_c["TAD_MSE"].mean())
+    diff_tad_mse_mean = float(df_d["TAD_MSE"].mean())
     chrom_label = ",".join(f"chr{c}" for c in common_chroms)
 
     def _lb_row(name, mtype, dff, ep, vloss):
@@ -2260,6 +2317,8 @@ def compare_two_models(
             "Katmanlı Spearman ρ(d) (raw)": float(dff["DistStrat_Spearman_raw"].mean()),
             "Band Pearson r (raw)": float(dff["Pearson_all_raw"].mean()),
             "Band Spearman ρ (raw)": float(dff["Spearman_all_raw"].mean()),
+            "TAD Pearson r": float(dff["TAD_Pearson"].mean()),
+            "TAD MSE": float(dff["TAD_MSE"].mean()),
             "MAE (raw)": float(dff["MAE_raw"].mean()),
             "MSE (raw)": float(dff["MSE_raw"].mean()),
             "RMSE (raw)": float(dff["RMSE_raw"].mean()),
@@ -2287,6 +2346,7 @@ def compare_two_models(
             "Katmanlı Spearman ρ(d) (raw)",
             "Band Pearson r (raw)",
             "Band Spearman ρ (raw)",
+            "TAD Pearson r",
             "SSIM (log1p)",
         ]
         y_c = np.arange(len(corr_keys))
@@ -2306,11 +2366,11 @@ def compare_two_models(
         ax_corr.invert_yaxis()
         ax_corr.set_xlim(min(0.0, float(np.nanmin(c_vals + d_vals))) - 0.05, max(max(c_vals + d_vals), 0.5) * 1.18)
         ax_corr.set_xlabel("Skor")
-        ax_corr.set_title("Korelasyon (main) ve Yapısal Benzerlik Metrikleri (Yüksek = İyi)", fontsize=11, fontweight="bold")
+        ax_corr.set_title("Korelasyon (main), TAD ve Yapısal Benzerlik Metrikleri (Yüksek = İyi)", fontsize=11, fontweight="bold")
         ax_corr.grid(True, axis="x", alpha=0.3)
         ax_corr.legend(loc="lower right")
 
-        err_keys = ["MAE (raw)", "RMSE (raw)"]
+        err_keys = ["MAE (raw)", "RMSE (raw)", "TAD MSE"]
         x_e = np.arange(len(err_keys))
         w_e = 0.34
         ce_vals = [float(cgan_row[k]) for k in err_keys]
@@ -2468,6 +2528,12 @@ def compare_two_models(
             "cgan_spearman_raw": cgan_spearman_mean,
             "diffusion_spearman_raw": diff_spearman_mean,
             "delta_spearman_raw": diff_spearman_mean - cgan_spearman_mean,
+            "cgan_tad_pearson": cgan_tad_p_mean,
+            "diffusion_tad_pearson": diff_tad_p_mean,
+            "delta_tad_pearson": diff_tad_p_mean - cgan_tad_p_mean,
+            "cgan_tad_mse": cgan_tad_mse_mean,
+            "diffusion_tad_mse": diff_tad_mse_mean,
+            "delta_tad_mse": diff_tad_mse_mean - cgan_tad_mse_mean,
         },
         "files": {
             "fairness_audit": fairness_path,
@@ -2612,6 +2678,10 @@ def compare_four_scenarios(
             "DistStrat_Spearman_raw_mean": np.nan,
             "Band_Pearson_raw_mean": np.nan,
             "Band_Spearman_raw_mean": np.nan,
+            "TAD_Pearson_mean": np.nan,
+            "TAD_Pearson_std": np.nan,
+            "TAD_MSE_mean": np.nan,
+            "TAD_MSE_std": np.nan,
             "MAE_raw_mean": np.nan,
             "MSE_raw_mean": np.nan,
             "RMSE_raw_mean": np.nan,
@@ -2622,11 +2692,15 @@ def compare_four_scenarios(
             "Delta_vs_Baseline_Pearson_AUC": np.nan,
             "Delta_Diff_minus_cGAN_Pearson_AUC": np.nan,
             "Delta_Diff_minus_cGAN_Spearman_AUC": np.nan,
+            "Delta_Diff_minus_cGAN_TAD_Pearson": np.nan,
+            "Delta_Diff_minus_cGAN_TAD_MSE": np.nan,
         }
 
     def _fill_metrics(row, df_metrics, base_pauc, base_sauc, chroms_used, fair_flag, best_ep, min_vloss):
         p_m, p_s = _safe_mean_std(df_metrics["Pearson_AUC"])
         s_m, s_s = _safe_mean_std(df_metrics["Spearman_AUC"])
+        tp_m, tp_s = _safe_mean_std(df_metrics["TAD_Pearson"])
+        tm_m, tm_s = _safe_mean_std(df_metrics["TAD_MSE"])
         row["Status"] = "completed"
         row["N_Test_Chroms"] = int(len(df_metrics))
         row["Chromosomes"] = ",".join(f"chr{c}" for c in chroms_used)
@@ -2641,6 +2715,10 @@ def compare_four_scenarios(
         row["DistStrat_Spearman_raw_mean"] = float(df_metrics["DistStrat_Spearman_raw"].mean())
         row["Band_Pearson_raw_mean"] = float(df_metrics["Pearson_all_raw"].mean())
         row["Band_Spearman_raw_mean"] = float(df_metrics["Spearman_all_raw"].mean())
+        row["TAD_Pearson_mean"] = tp_m
+        row["TAD_Pearson_std"] = tp_s
+        row["TAD_MSE_mean"] = tm_m
+        row["TAD_MSE_std"] = tm_s
         row["MAE_raw_mean"] = float(df_metrics["MAE_raw"].mean())
         row["MSE_raw_mean"] = float(df_metrics["MSE_raw"].mean())
         row["RMSE_raw_mean"] = float(df_metrics["RMSE_raw"].mean())
@@ -2710,10 +2788,16 @@ def compare_four_scenarios(
 
             delta_p = row_d["Pearson_AUC_mean"] - row_c["Pearson_AUC_mean"]
             delta_s = row_d["Spearman_AUC_mean"] - row_c["Spearman_AUC_mean"]
+            delta_tp = row_d["TAD_Pearson_mean"] - row_c["TAD_Pearson_mean"]
+            delta_tm = row_d["TAD_MSE_mean"] - row_c["TAD_MSE_mean"]
             row_c["Delta_Diff_minus_cGAN_Pearson_AUC"] = delta_p
             row_d["Delta_Diff_minus_cGAN_Pearson_AUC"] = delta_p
             row_c["Delta_Diff_minus_cGAN_Spearman_AUC"] = delta_s
             row_d["Delta_Diff_minus_cGAN_Spearman_AUC"] = delta_s
+            row_c["Delta_Diff_minus_cGAN_TAD_Pearson"] = delta_tp
+            row_d["Delta_Diff_minus_cGAN_TAD_Pearson"] = delta_tp
+            row_c["Delta_Diff_minus_cGAN_TAD_MSE"] = delta_tm
+            row_d["Delta_Diff_minus_cGAN_TAD_MSE"] = delta_tm
 
             curve_by_species[sp] = {
                 "bin_size": bin_size,
@@ -2785,9 +2869,14 @@ def compare_four_scenarios(
                 ("Spearman_AUC_mean", "Spearman AUC"),
                 ("DistStrat_Pearson_raw_mean", "DistStrat r(d)"),
                 ("DistStrat_Spearman_raw_mean", "DistStrat ρ(d)"),
+                ("TAD_Pearson_mean", "TAD Pearson r"),
                 ("SSIM_log1p_mean", "SSIM (log1p)"),
             ]
-            err_cols = [("MAE_raw_mean", "MAE (raw)"), ("RMSE_raw_mean", "RMSE (raw)")]
+            err_cols = [
+                ("MAE_raw_mean", "MAE (raw)"),
+                ("RMSE_raw_mean", "RMSE (raw)"),
+                ("TAD_MSE_mean", "TAD MSE"),
+            ]
             colors = {
                 "human_cgan": "#ff7f0e",
                 "human_diffusion": "#1f77b4",
@@ -2938,7 +3027,8 @@ def compare_four_scenarios(
     display_cols = [
         "Scenario", "Species", "Model", "Status", "FeatureSet", "N_Features",
         "N_Test_Chroms", "Fair_Within_Species", "Pearson_AUC_mean", "Spearman_AUC_mean",
-        "DistStrat_Pearson_raw_mean", "MAE_raw_mean", "SSIM_log1p_mean",
+        "DistStrat_Pearson_raw_mean", "TAD_Pearson_mean", "TAD_MSE_mean",
+        "MAE_raw_mean", "SSIM_log1p_mean",
         "Baseline_Pearson_AUC", "Delta_Diff_minus_cGAN_Pearson_AUC",
     ]
     df_disp = df_summary[[c for c in display_cols if c in df_summary.columns]].copy()
@@ -2966,7 +3056,10 @@ def compare_four_scenarios(
                 f"Test Kromozomları={fa['evaluated_chromosomes']}, "
                 f"cGAN Pearson AUC={sm['cgan_pearson_auc']:.4f}, "
                 f"Diffusion Pearson AUC={sm['diffusion_pearson_auc']:.4f}, "
-                f"Δ(Diff - cGAN)={sm['delta_pearson_auc']:+.4f} → Kazanan: **{winner}**"
+                f"Δ(Diff - cGAN)={sm['delta_pearson_auc']:+.4f}, "
+                f"cGAN TAD Pearson={sm['cgan_tad_pearson']:.4f} (TAD MSE={sm['cgan_tad_mse']:.4f}), "
+                f"Diffusion TAD Pearson={sm['diffusion_tad_pearson']:.4f} (TAD MSE={sm['diffusion_tad_mse']:.4f}) "
+                f"→ Kazanan: **{winner}**"
             )
             if fa["warnings"]:
                 lines.append(f"  - Uyarılar: {'; '.join(fa['warnings'])}")

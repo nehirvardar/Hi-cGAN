@@ -495,7 +495,7 @@ class TestPhase2RnaDiffusionClean(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(pred_out, "evaluation", "evaluation_metrics_full.csv")))
         import pandas as pd
         df_sc = pd.read_csv(os.path.join(pred_out, "evaluation", "core_metrics_scorecard.csv"))
-        for col in ("Kromozom", "Pearson AUC (main)", "Spearman AUC (main)", "Katmanlı Pearson r(d) (raw)", "Katmanlı Spearman ρ(d) (raw)", "Band Pearson r (raw)", "Band Spearman ρ (raw)", "MAE (raw)", "MSE (raw)", "RMSE (raw)", "SSIM (log1p)", "PSNR (log1p)"):
+        for col in ("Kromozom", "Pearson AUC (main)", "Spearman AUC (main)", "Katmanlı Pearson r(d) (raw)", "Katmanlı Spearman ρ(d) (raw)", "Band Pearson r (raw)", "Band Spearman ρ (raw)", "TAD Pearson r", "TAD MSE", "MAE (raw)", "MSE (raw)", "RMSE (raw)", "SSIM (log1p)", "PSNR (log1p)"):
             self.assertIn(col, df_sc.columns)
         self.assertNotIn("Bileşik Skor (0-100)", df_sc.columns)
         self.assertTrue(os.path.exists(os.path.join(pred_out, "evaluation", "heatmap_triple_chr21.png")))
@@ -607,8 +607,14 @@ class TestPhase2RnaDiffusionClean(unittest.TestCase):
         self.assertTrue(res["fairness_audit"]["fair_comparison"])
         self.assertEqual(res["fairness_audit"]["evaluated_chromosomes"], ["chr21"])
         self.assertEqual(len(res["leaderboard"]), 2)
+        self.assertIn("TAD Pearson r", res["leaderboard"].columns)
+        self.assertIn("TAD MSE", res["leaderboard"].columns)
         self.assertIn("Delta_Diff_minus_cGAN_Pearson_AUC", res["per_chromosome"].columns)
+        self.assertIn("Delta_Diff_minus_cGAN_TAD_Pearson", res["per_chromosome"].columns)
+        self.assertIn("Delta_Diff_minus_cGAN_TAD_MSE", res["per_chromosome"].columns)
         self.assertIn("delta_pearson_auc", res["summary_metrics"])
+        self.assertIn("delta_tad_pearson", res["summary_metrics"])
+        self.assertIn("delta_tad_mse", res["summary_metrics"])
         for key, fpath in res["files"].items():
             if isinstance(fpath, list):
                 for p in fpath:
