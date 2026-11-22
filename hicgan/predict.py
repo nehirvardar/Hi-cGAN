@@ -188,10 +188,11 @@ def createDataContainer(pChromNameList, pOutputFolder, pChromatinFolder, pBinSiz
     testdataContainerList = []
     chromSizesSource = chromSizesPath or pChromatinFolder
     if inputMode == "random2d" and chromSizesSource is None:
-        defaultNpzDir = "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"
-        if os.path.exists(defaultNpzDir):
-            chromSizesSource = defaultNpzDir
-            log.info("[PREDICT-DATA] Using default chromosome sizes source: %s", chromSizesSource)
+        for defaultNpzDir in ("data/human/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"):
+            if os.path.exists(defaultNpzDir):
+                chromSizesSource = defaultNpzDir
+                log.info("[PREDICT-DATA] Using default chromosome sizes source: %s", chromSizesSource)
+                break
 
     for chrom in pChromNameList:
         numBinsChrom = None
@@ -414,7 +415,7 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
 
     # Resolve predictionChromosomes from splitFile when omitted
     if not predictionChromosomes:
-        split_candidates = [pSplitFile] if pSplitFile else ["hicgan/data/splits.txt", "data/splits.txt"]
+        split_candidates = [pSplitFile] if pSplitFile else ["data/human/splits.txt", "hicgan/data/splits.txt", "data/splits.txt"]
         resolved_split = next((p for p in split_candidates if p and os.path.exists(p)), None)
         if resolved_split is None:
             if pMode in ("predict", "make-matrix"):
@@ -437,12 +438,12 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
         if pDataDir is not None or pGtDir is not None:
             data_candidates = [pDataDir, pGtDir]
         else:
-            data_candidates = ["hicgan/data/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"]
+            data_candidates = ["data/human/rna_gt", "hicgan/data/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"]
         pChromSizesPath = next((p for p in data_candidates if p and os.path.exists(p)), None)
 
     # Auto-resolve feature_pack directory when predictionChromosomesFolders is omitted and inputMode is not random2d
     if not predictionChromosomesFolders and pInputMode != "random2d":
-        fp_candidates = ["data/feature_paketi_20261029", "data/feature_pack"]
+        fp_candidates = ["data/human/feature_pack", "data/feature_paketi_20261029", "data/feature_pack"]
         resolved_fp = next((p for p in fp_candidates if os.path.exists(p) and featurePack.is_feature_pack_source(p)), None)
         if resolved_fp is not None:
             predictionChromosomesFolders = resolved_fp
@@ -1167,7 +1168,7 @@ def _run_unified_eval(
     if pGtDir is not None or pDataDir is not None:
         gt_candidates = [pGtDir, pDataDir]
     else:
-        gt_candidates = [pChromSizesPath, "hicgan/data/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"]
+        gt_candidates = [pChromSizesPath, "data/human/rna_gt", "hicgan/data/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"]
     resolved_gt = next((p for p in gt_candidates if p and os.path.exists(p) and utils.isNpzMatrixSource(p)), None)
     if resolved_gt is None:
         log.warning("[EVAL] Ground-truth .npz directory not found; skipping --runEval.")

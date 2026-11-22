@@ -126,7 +126,7 @@ class TestPhase2RnaDiffusionClean(unittest.TestCase):
         shutil.rmtree(cls.tmp_root, ignore_errors=True)
 
     def test_01_splits_integrity(self):
-        real_split = os.path.join(REPO_ROOT, "hicgan", "data", "splits.txt")
+        real_split = os.path.join(REPO_ROOT, "data", "human", "splits.txt")
         self.assertTrue(os.path.exists(real_split))
         parsed = utils.parseSplitFile(real_split)
         self.assertEqual(set(parsed.keys()), {"train", "val", "test"})

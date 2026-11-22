@@ -16,7 +16,7 @@ from .lib import evaluation, featurePack, utils
 log = logging.getLogger(__name__)
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_DEFAULT_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "scenarios_default.json")
+_DEFAULT_CONFIG = os.path.join(_REPO_ROOT, "configs", "scenarios_default.json")
 ALL_SCENARIOS = ("human_cgan", "human_diffusion", "mouse_cgan", "mouse_diffusion")
 
 

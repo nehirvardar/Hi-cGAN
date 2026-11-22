@@ -35,9 +35,10 @@ def _resolve_candidate_pack_path(pPath: str) -> str:
         if os.path.exists(alt):
             return alt
         repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        alt_repo = os.path.join(repo_root, "data", "feature_pack")
-        if os.path.exists(alt_repo):
-            return alt_repo
+        for rel in (("data", "human", "feature_pack"), ("data", "feature_pack")):
+            alt_repo = os.path.join(repo_root, *rel)
+            if os.path.exists(alt_repo):
+                return alt_repo
     return pPath
 
 

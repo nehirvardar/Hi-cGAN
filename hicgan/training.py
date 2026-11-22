@@ -946,7 +946,7 @@ def main(args=None):
                 raise SystemExit(f"Aborting. Provided --splitFile not found: {args.splitFile}")
             resolved_split = args.splitFile
         else:
-            split_candidates = ["hicgan/data/splits.txt", "data/splits.txt"]
+            split_candidates = ["data/human/splits.txt", "hicgan/data/splits.txt", "data/splits.txt"]
             resolved_split = next((p for p in split_candidates if p and os.path.exists(p)), None)
         if resolved_split is None:
             raise SystemExit(
@@ -968,6 +968,7 @@ def main(args=None):
             resolved_data = args.dataDir
         else:
             data_candidates = [
+                "data/human/rna_gt",
                 "hicgan/data/rna_gt",
                 "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count",
             ]
@@ -984,7 +985,7 @@ def main(args=None):
 
     # Auto-resolve feature_pack directory ONLY when chromatin folders are completely omitted and inputMode is not random2d
     if (not args.trainOnly) and args.inputMode != "random2d" and (not args.trainingChromatinFolders or not args.validationChromatinFolders):
-        fp_candidates = ["data/feature_paketi_20261029", "data/feature_pack"]
+        fp_candidates = ["data/human/feature_pack", "data/feature_paketi_20261029", "data/feature_pack"]
         resolved_fp = next((p for p in fp_candidates if os.path.exists(p) and featurePack.is_feature_pack_source(p)), None)
         if resolved_fp is not None:
             if not args.trainingChromatinFolders:

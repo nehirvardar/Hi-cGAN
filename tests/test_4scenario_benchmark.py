@@ -221,8 +221,8 @@ class TestFourScenarioBenchmark(unittest.TestCase):
         np.testing.assert_allclose(dense_p, dense_p.T, atol=1e-6)
         self.assertAlmostEqual(float(dense_p[0, 5]), float(np.exp(-0.15 * 5)), places=5)
 
-        # 5) Real repo data/feature_pack with core_shared -> exact 12 expected features
-        real_fp = os.path.join(REPO_ROOT, "data", "feature_pack")
+        # 5) Real repo data/human/feature_pack with core_shared -> exact 12 expected features
+        real_fp = os.path.join(REPO_ROOT, "data", "human", "feature_pack")
         _, real_core = featurePack.get_chrom_bin_features(real_fp, "21", pFeatureSet="core_shared", pIncludeIndicators=False)
         expected_12 = [
             "rmsk_lcr_pc_exonic_fraction",
@@ -242,8 +242,8 @@ class TestFourScenarioBenchmark(unittest.TestCase):
 
     def test_02_splits_cross_species_guard_and_dry_run(self):
         # 1) Human and Mouse split files integrity
-        h_splits = utils.parseSplitFile(os.path.join(REPO_ROOT, "hicgan", "data", "splits.txt"))
-        m_splits = utils.parseSplitFile(os.path.join(REPO_ROOT, "hicgan", "data", "splits_mouse.txt"))
+        h_splits = utils.parseSplitFile(os.path.join(REPO_ROOT, "data", "human", "splits.txt"))
+        m_splits = utils.parseSplitFile(os.path.join(REPO_ROOT, "data", "mouse", "splits.txt"))
         self.assertEqual(sum(len(v) for v in h_splits.values()), 23)
         self.assertEqual(sum(len(v) for v in m_splits.values()), 20)
         m_all = m_splits["train"] + m_splits["val"] + m_splits["test"]
@@ -252,10 +252,11 @@ class TestFourScenarioBenchmark(unittest.TestCase):
         self.assertTrue(set(m_splits["train"]).isdisjoint(set(m_splits["test"])))
         self.assertTrue(set(m_splits["val"]).isdisjoint(set(m_splits["test"])))
 
-        # 2) Cross-species leak guard: non-existent mouse feature_pack must NEVER redirect to human data/feature_pack
-        resolved_mouse = featurePack._resolve_candidate_pack_path("data/mouse/feature_pack")
-        self.assertEqual(resolved_mouse, "data/mouse/feature_pack")
-        self.assertFalse(featurePack.is_feature_pack_source("data/mouse/feature_pack"))
+        # 2) Cross-species leak guard: non-existent mouse feature_pack must NEVER redirect to human data/human/feature_pack
+        fake_mouse_fp = "data/mouse_nonexistent/feature_pack"
+        resolved_mouse = featurePack._resolve_candidate_pack_path(fake_mouse_fp)
+        self.assertEqual(resolved_mouse, fake_mouse_fp)
+        self.assertFalse(featurePack.is_feature_pack_source(fake_mouse_fp))
 
         # 3) predict.py must fail fast when explicit --dataDir is missing (no silent human fallback)
         with self.assertRaises(FileNotFoundError):
