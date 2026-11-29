@@ -221,8 +221,8 @@ class TestFourScenarioBenchmark(unittest.TestCase):
         np.testing.assert_allclose(dense_p, dense_p.T, atol=1e-6)
         self.assertAlmostEqual(float(dense_p[0, 5]), float(np.exp(-0.15 * 5)), places=5)
 
-        # 5) Real repo data/human/feature_pack with core_shared -> exact 12 expected features
-        real_fp = os.path.join(REPO_ROOT, "data", "human", "feature_pack")
+        # 5) Real repo data/human/250kb/feature_pack & data/mouse/250kb/feature_pack with core_shared -> exact 12 expected features
+        real_fp = os.path.join(REPO_ROOT, "data", "human", "250kb", "feature_pack")
         _, real_core = featurePack.get_chrom_bin_features(real_fp, "21", pFeatureSet="core_shared", pIncludeIndicators=False)
         expected_12 = [
             "rmsk_lcr_pc_exonic_fraction",
@@ -239,6 +239,9 @@ class TestFourScenarioBenchmark(unittest.TestCase):
             "mirna_expr_sum_log1p_cpm",
         ]
         self.assertEqual(real_core, expected_12)
+        real_mouse_fp = os.path.join(REPO_ROOT, "data", "mouse", "250kb", "feature_pack")
+        _, mouse_core = featurePack.get_chrom_bin_features(real_mouse_fp, "19", pFeatureSet="core_shared", pIncludeIndicators=False)
+        self.assertEqual(len(mouse_core), 12)
 
     def test_02_splits_cross_species_guard_and_dry_run(self):
         # 1) Human and Mouse split files integrity
@@ -252,11 +255,32 @@ class TestFourScenarioBenchmark(unittest.TestCase):
         self.assertTrue(set(m_splits["train"]).isdisjoint(set(m_splits["test"])))
         self.assertTrue(set(m_splits["val"]).isdisjoint(set(m_splits["test"])))
 
-        # 2) Cross-species leak guard: non-existent mouse feature_pack must NEVER redirect to human data/human/feature_pack
-        fake_mouse_fp = "data/mouse_nonexistent/feature_pack"
+        # 2) Multi-resolution parsing, folder tree, and cross-species / cross-resolution leak guards
+        for tok, bp_exp, tag_exp in (
+            (50000, 50000, "50kb"),
+            ("50k", 50000, "50kb"),
+            ("50kb", 50000, "50kb"),
+            ("100k", 100000, "100kb"),
+            ("100kb", 100000, "100kb"),
+            ("250k", 250000, "250kb"),
+            ("250kb", 250000, "250kb"),
+        ):
+            self.assertEqual(utils.parseBinSize(tok), bp_exp)
+            self.assertEqual(utils.formatBinSizeTag(tok), tag_exp)
+
+        for sp in ("human", "mouse"):
+            for res_tag in ("50kb", "100kb", "250kb"):
+                self.assertTrue(os.path.isdir(os.path.join(REPO_ROOT, "data", sp, res_tag, "rna_gt")))
+                self.assertTrue(os.path.isdir(os.path.join(REPO_ROOT, "data", sp, res_tag, "feature_pack")))
+
+        fake_mouse_fp = "data/mouse_nonexistent/250kb/feature_pack"
         resolved_mouse = featurePack._resolve_candidate_pack_path(fake_mouse_fp)
         self.assertEqual(resolved_mouse, fake_mouse_fp)
         self.assertFalse(featurePack.is_feature_pack_source(fake_mouse_fp))
+
+        fake_50k_alias = "data/human/50kb/feature_paketi_50kb"
+        self.assertEqual(featurePack._resolve_candidate_pack_path(fake_50k_alias), fake_50k_alias)
+        self.assertFalse(featurePack.is_feature_pack_source(fake_50k_alias))
 
         # 3) predict.py must fail fast when explicit --dataDir is missing (no silent human fallback)
         with self.assertRaises(FileNotFoundError):
@@ -266,11 +290,12 @@ class TestFourScenarioBenchmark(unittest.TestCase):
                 "--outputFolder", os.path.join(self.tmp_root, "bad_pred_out"),
             ])
 
-        # 4) --dryRun --skipMissingData CLI checks across feature overrides
+        # 4) --dryRun --skipMissingData CLI checks across feature & multi-resolution overrides
         for extra_args, expect_str in (
             ([], "12 features"),
-            (["--featureSet", "direct"], "13 features"),
-            (["--featureSet", "representative", "--noPairFeatures"], "effective_use_pair=False"),
+            (["--binSize", "250kb", "--featureSet", "direct"], "13 features"),
+            (["--binSize", "250k", "--featureSet", "representative", "--noPairFeatures"], "effective_use_pair=False"),
+            (["--binSizes", "50kb", "100kb", "250kb"], "[50kb / 50000 bp]"),
         ):
             proc = subprocess.run(
                 [sys.executable, "-m", "hicgan.benchmark", "--dryRun", "--skipMissingData"] + extra_args,

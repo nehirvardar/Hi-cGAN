@@ -17,6 +17,7 @@ log = logging.getLogger(__name__)
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _DEFAULT_CONFIG = os.path.join(_REPO_ROOT, "configs", "scenarios_default.json")
+_DEFAULT_OUTPUT_BASE = "output_models/benchmark_4way"
 ALL_SCENARIOS = ("human_cgan", "human_diffusion", "mouse_cgan", "mouse_diffusion")
 
 
@@ -33,6 +34,18 @@ def _resolve_path(path_str: Optional[str]) -> Optional[str]:
     return os.path.abspath(path_str)
 
 
+def _format_path_template(template_str: Optional[str], bin_size: int) -> Optional[str]:
+    if not template_str:
+        return template_str
+    bin_tag = utils.formatBinSizeTag(bin_size)
+    return (
+        str(template_str)
+        .replace("{binSizeTag}", bin_tag)
+        .replace("{bin_tag}", bin_tag)
+        .replace("{binSize}", str(int(bin_size)))
+    )
+
+
 def _parse_kv_overrides(items: Optional[List[str]]) -> Dict[str, str]:
     out: Dict[str, str] = {}
     for item in (items or []):
@@ -41,6 +54,81 @@ def _parse_kv_overrides(items: Optional[List[str]]) -> Dict[str, str]:
         k, v = item.split("=", 1)
         out[k.strip().lower()] = v.strip()
     return out
+
+
+def _parse_bin_sizes(
+    bin_size_arg: Optional[str],
+    bin_sizes_arg: Optional[List[str]],
+    default_bin_size: int,
+    supported_bin_sizes: List[int],
+) -> List[int]:
+    raw_tokens: List[str] = []
+    if bin_sizes_arg:
+        for item in bin_sizes_arg:
+            raw_tokens.extend([t.strip() for t in str(item).split(",") if t.strip()])
+    elif bin_size_arg is not None:
+        raw_tokens.extend([t.strip() for t in str(bin_size_arg).split(",") if t.strip()])
+
+    if not raw_tokens:
+        return [utils.parseBinSize(default_bin_size)]
+
+    resolved: List[int] = []
+    for tok in raw_tokens:
+        if tok.lower() == "all":
+            cands = [utils.parseBinSize(b) for b in supported_bin_sizes]
+        else:
+            cands = [utils.parseBinSize(tok)]
+        for c in cands:
+            if c not in resolved:
+                resolved.append(c)
+    return resolved
+
+
+def _resolve_species_paths_for_binsize(
+    species_key: str,
+    sp_raw: dict,
+    bin_size: int,
+    data_overrides: Dict[str, str],
+    chrom_overrides: Dict[str, str],
+    split_overrides: Dict[str, str],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    bin_tag = utils.formatBinSizeTag(bin_size)
+    res_map = sp_raw.get("resolutions") or {}
+    res_cfg = res_map.get(bin_tag) or res_map.get(str(int(bin_size))) or {}
+    fallback_defaults = utils.resolveDefaultSpeciesPaths(species_key, bin_size)
+
+    if species_key in data_overrides:
+        data_dir = _format_path_template(data_overrides[species_key], bin_size)
+    elif res_cfg.get("dataDir"):
+        data_dir = res_cfg["dataDir"]
+    elif sp_raw.get("dataDirTemplate"):
+        data_dir = _format_path_template(sp_raw["dataDirTemplate"], bin_size)
+    elif res_map:
+        data_dir = fallback_defaults["data_dir"]
+    else:
+        data_dir = sp_raw.get("dataDir") or fallback_defaults["data_dir"]
+
+    if species_key in chrom_overrides:
+        chrom_dir = _format_path_template(chrom_overrides[species_key], bin_size)
+    elif res_cfg.get("chromatinDir"):
+        chrom_dir = res_cfg["chromatinDir"]
+    elif sp_raw.get("chromatinDirTemplate"):
+        chrom_dir = _format_path_template(sp_raw["chromatinDirTemplate"], bin_size)
+    elif res_map:
+        chrom_dir = fallback_defaults["chromatin_dir"]
+    else:
+        chrom_dir = sp_raw.get("chromatinDir") or fallback_defaults["chromatin_dir"]
+
+    if species_key in split_overrides:
+        split_file = _format_path_template(split_overrides[species_key], bin_size)
+    elif res_cfg.get("splitFile"):
+        split_file = res_cfg["splitFile"]
+    elif sp_raw.get("splitFile"):
+        split_file = _format_path_template(sp_raw["splitFile"], bin_size)
+    else:
+        split_file = fallback_defaults["split_file"]
+
+    return data_dir, chrom_dir, split_file
 
 
 def _expand_scenario_tokens(tokens: List[str]) -> List[str]:
@@ -103,11 +191,13 @@ def _cleanup_file_handlers():
 def _validate_species_resources(
     species_key: str,
     sp_cfg: dict,
+    bin_size: int,
     feature_set: str,
     include_indicators: bool,
     exclude_features: List[str],
     use_pair_features: bool,
 ) -> dict:
+    bin_tag = utils.formatBinSizeTag(bin_size)
     data_dir = _resolve_path(sp_cfg.get("dataDir"))
     chromatin_dir = _resolve_path(sp_cfg.get("chromatinDir"))
     split_file = _resolve_path(sp_cfg.get("splitFile"))
@@ -154,16 +244,40 @@ def _validate_species_resources(
         ]
         if missing_chroms:
             missing.append(f"missing target chrom .npz files in {data_dir}: {missing_chroms}")
+        elif fp_info is not None and all_split_chroms:
+            # Sanity-check bin count alignment between rna_gt and feature_pack on first split chromosome
+            probe_ch = all_split_chroms[0]
+            try:
+                gt_mat, _ = utils.getMatrixFromNpz(data_dir, probe_ch, pBinSizeInt=bin_size)
+                fp_arr, _ = featurePack.get_chrom_bin_features(
+                    chromatin_dir,
+                    probe_ch,
+                    pFeatureSet=feature_set,
+                    pIncludeIndicators=include_indicators,
+                    pExcludeFeatures=exclude_features,
+                )
+                gt_bins = int(gt_mat.shape[0])
+                fp_bins = int(fp_arr.shape[0])
+                tol = max(5, int(round(0.05 * gt_bins)))
+                if abs(gt_bins - fp_bins) > tol:
+                    missing.append(
+                        f"binSize mismatch on chr{probe_ch} at {bin_tag}: rna_gt has {gt_bins} bins "
+                        f"but feature_pack has {fp_bins} bins"
+                    )
+            except Exception as exc:
+                warnings.append(f"[{species_key}@{bin_tag}] Could not cross-check chr{probe_ch} bin counts: {exc}")
 
     effective_pair = bool(use_pair_features) and (input_mode == "feature_pack")
     if fp_info is not None and effective_pair and not fp_info["has_pair_features"]:
         effective_pair = False
         warnings.append(
-            f"[{species_key}] pair_features source not found in {chromatin_dir}; disabling 2D pair channel for this species."
+            f"[{species_key}@{bin_tag}] pair_features source not found in {chromatin_dir}; disabling 2D pair channel for this species."
         )
 
     return {
         "species": species_key,
+        "bin_size": int(bin_size),
+        "bin_tag": bin_tag,
         "label": sp_cfg.get("label", species_key),
         "ready": len(missing) == 0,
         "missing": missing,
@@ -178,9 +292,15 @@ def _validate_species_resources(
     }
 
 
-def _resolve_scenario_dirs(scenario_id: str, output_root: str, override_dir: Optional[str]) -> Tuple[str, str, str]:
+def _resolve_scenario_dirs(
+    scenario_id: str,
+    output_root: str,
+    override_dir: Optional[str],
+    bin_size: Optional[int] = None,
+) -> Tuple[str, str, str]:
     if override_dir:
-        base = os.path.abspath(override_dir)
+        formatted = _format_path_template(override_dir, bin_size) if bin_size is not None else override_dir
+        base = os.path.abspath(formatted)
         if os.path.isdir(os.path.join(base, "train_run")) or os.path.isdir(os.path.join(base, "predict_run")):
             return base, os.path.join(base, "train_run"), os.path.join(base, "predict_run")
         if os.path.isdir(os.path.join(base, "test_eval")):
@@ -190,7 +310,7 @@ def _resolve_scenario_dirs(scenario_id: str, output_root: str, override_dir: Opt
     return base, os.path.join(base, "train_run"), os.path.join(base, "predict_run")
 
 
-def _checkpoint_exists(train_dir: str, model_type: str) -> bool:
+def _checkpoint_exists(train_dir: str, model_type: str, expected_bin_size: Optional[int] = None) -> bool:
     if not os.path.isdir(train_dir):
         return False
     names = (
@@ -198,14 +318,47 @@ def _checkpoint_exists(train_dir: str, model_type: str) -> bool:
         if model_type == "cgan"
         else ("denoiser_best.keras", "denoiser_final.keras")
     )
-    return any(os.path.exists(os.path.join(train_dir, fn)) for fn in names)
+    if not any(os.path.exists(os.path.join(train_dir, fn)) for fn in names):
+        return False
+    if expected_bin_size is not None:
+        meta_path = os.path.join(train_dir, "hicgan_metadata.pkl")
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "rb") as fh:
+                    meta = pickle.load(fh)
+                if isinstance(meta, dict) and meta.get("binSize") is not None:
+                    if int(meta["binSize"]) != int(expected_bin_size):
+                        log.warning(
+                            "[CHECKPOINT-MISMATCH] Existing checkpoint in %s has binSize=%s != requested %s; will not reuse.",
+                            train_dir,
+                            meta.get("binSize"),
+                            expected_bin_size,
+                        )
+                        return False
+            except Exception:
+                pass
+    return True
 
 
-def _predictions_exist(pred_dir: str) -> bool:
-    return bool(
+def _predictions_exist(pred_dir: str, train_dir: Optional[str] = None, expected_bin_size: Optional[int] = None) -> bool:
+    has_npz = bool(
         glob.glob(os.path.join(pred_dir, "npz_matrices", "chr*.npz"))
         or glob.glob(os.path.join(pred_dir, "chr*.npz"))
     )
+    if not has_npz:
+        return False
+    if expected_bin_size is not None and train_dir:
+        meta_path = os.path.join(train_dir, "hicgan_metadata.pkl")
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "rb") as fh:
+                    meta = pickle.load(fh)
+                if isinstance(meta, dict) and meta.get("binSize") is not None:
+                    if int(meta["binSize"]) != int(expected_bin_size):
+                        return False
+            except Exception:
+                pass
+    return True
 
 
 def _build_train_argv(scenario_cfg: dict, res: dict, train_dir: str) -> List[str]:
@@ -300,7 +453,7 @@ def _build_predict_argv(scenario_cfg: dict, res: dict, train_dir: str, pred_dir:
 
 def parse_arguments(args=None):
     parser = argparse.ArgumentParser(
-        description="Unified 4-Scenario (Human/Mouse x cGAN/Diffusion) Training, Prediction & Comparison Pipeline"
+        description="Unified Multi-Resolution 4-Scenario (Human/Mouse x cGAN/Diffusion) Benchmark Pipeline"
     )
     parser.add_argument("--config", type=str, default=_DEFAULT_CONFIG, help="Path to scenarios JSON config.")
     parser.add_argument(
@@ -318,21 +471,33 @@ def parse_arguments(args=None):
     parser.add_argument(
         "--outputRoot",
         type=str,
-        default="output_models/benchmark_4way",
-        help="Root directory for all scenario runs and comparison outputs.",
+        default=None,
+        help="Root directory for scenario runs and comparison outputs (defaults to output_models/benchmark_4way/<binSizeTag>).",
     )
-    parser.add_argument("--skipMissingData", action="store_true", default=False, help="Warn and skip species whose data is not yet present.")
-    parser.add_argument("--skipExisting", action="store_true", default=False, help="Skip train/predict if outputs already exist.")
+    parser.add_argument("--skipMissingData", action="store_true", default=False, help="Warn and skip species/resolutions whose data is not yet present.")
+    parser.add_argument("--skipExisting", action="store_true", default=False, help="Skip train/predict if matching-binSize outputs already exist.")
     parser.add_argument("--dryRun", action="store_true", default=False, help="Validate paths and print selected features/commands without running.")
 
-    # Flexible feature & hyperparameter overrides
+    # Flexible feature, binSize & hyperparameter overrides
     parser.add_argument("--featureSet", "-fset", type=str, default=None, help="Override featureSet preset or comma-separated feature names.")
     parser.add_argument("--excludeFeatures", type=str, default=None, help="Comma-separated feature column or sheet names to exclude.")
     parser.add_argument("--usePairFeatures", dest="usePairFeatures", action="store_true", default=None, help="Enable 2D pair features.")
     parser.add_argument("--noPairFeatures", dest="usePairFeatures", action="store_false", help="Disable 2D pair features.")
     parser.add_argument("--includeIndicators", dest="includeIndicators", action="store_true", default=None, help="Include binary indicator channels.")
     parser.add_argument("--noIndicators", dest="includeIndicators", action="store_false", help="Exclude binary indicator channels.")
-    parser.add_argument("--binSize", type=int, default=None, help="Override binSize (bp).")
+    parser.add_argument(
+        "--binSize",
+        "-b",
+        type=str,
+        default=None,
+        help="Bin size to run: 50000/50k/50kb, 100000/100k/100kb, 250000/250k/250kb, comma-separated list, or 'all'.",
+    )
+    parser.add_argument(
+        "--binSizes",
+        nargs="+",
+        default=None,
+        help="Run multiple bin sizes sequentially and compare across resolutions (e.g. --binSizes 50kb 100kb 250kb or --binSizes all).",
+    )
     parser.add_argument("--epochs", type=int, default=None, help="Override number of training epochs.")
     parser.add_argument("--batchSize", type=int, default=None, help="Override batch size.")
     parser.add_argument("--windowSize", type=int, default=None, help="Override window size.")
@@ -343,40 +508,34 @@ def parse_arguments(args=None):
     parser.add_argument("--sampleSteps", type=int, default=None, help="Override Diffusion DDIM sample steps.")
     parser.add_argument("--seed", type=int, default=None, help="Override random seed.")
 
-    # Per-species / per-scenario path overrides
-    parser.add_argument("--speciesDataDir", nargs="*", default=None, help="Override dataDir as species=path (e.g. mouse=/path/to/rna_gt).")
-    parser.add_argument("--speciesChromatinDir", nargs="*", default=None, help="Override chromatinDir as species=path.")
+    # Per-species / per-scenario path overrides (supports optional {binSizeTag} placeholder)
+    parser.add_argument("--speciesDataDir", nargs="*", default=None, help="Override dataDir as species=path (supports {binSizeTag}).")
+    parser.add_argument("--speciesChromatinDir", nargs="*", default=None, help="Override chromatinDir as species=path (supports {binSizeTag}).")
     parser.add_argument("--speciesSplitFile", nargs="*", default=None, help="Override splitFile as species=path.")
     parser.add_argument("--scenarioDir", nargs="*", default=None, help="Reuse existing scenario dir as scenario_id=path.")
     return parser
 
 
-def main(args=None) -> dict:
-    parsed = parse_arguments().parse_args(args)
-    with open(parsed.config, "r", encoding="utf-8") as fh:
-        cfg = json.load(fh)
+def _run_single_binsize(
+    bin_size: int,
+    output_root: str,
+    base_defaults: dict,
+    species_cfgs: Dict[str, dict],
+    model_cfgs: Dict[str, dict],
+    data_overrides: Dict[str, str],
+    chrom_overrides: Dict[str, str],
+    split_overrides: Dict[str, str],
+    scenario_dir_overrides: Dict[str, str],
+    selected_scenarios: List[str],
+    stages: List[str],
+    parsed,
+) -> dict:
+    bin_tag = utils.formatBinSizeTag(bin_size)
+    defaults = dict(base_defaults)
+    defaults["binSize"] = int(bin_size)
 
-    defaults = dict(cfg.get("defaults", {}))
-    species_cfgs = {k: dict(v) for k, v in cfg.get("species", {}).items()}
-    model_cfgs = {k: dict(v) for k, v in cfg.get("models", {}).items()}
-
-    # Apply species path overrides
-    for k, path_v in _parse_kv_overrides(parsed.speciesDataDir).items():
-        species_cfgs.setdefault(k, {})["dataDir"] = path_v
-    for k, path_v in _parse_kv_overrides(parsed.speciesChromatinDir).items():
-        species_cfgs.setdefault(k, {})["chromatinDir"] = path_v
-    for k, path_v in _parse_kv_overrides(parsed.speciesSplitFile).items():
-        species_cfgs.setdefault(k, {})["splitFile"] = path_v
-    scenario_dir_overrides = _parse_kv_overrides(parsed.scenarioDir)
-
-    selected_scenarios = _expand_scenario_tokens(parsed.scenarios)
-    stages = _parse_stages(parsed.stages)
-    output_root = os.path.abspath(parsed.outputRoot)
-
-    # Apply global defaults & CLI overrides
     global_override_keys = {
         "featureSet": parsed.featureSet,
-        "binSize": parsed.binSize,
         "epochs": parsed.epochs,
         "batchSize": parsed.batchSize,
         "windowSize": parsed.windowSize,
@@ -399,7 +558,6 @@ def main(args=None) -> dict:
     else:
         defaults["excludeFeatures"] = featurePack.parse_exclude_features(defaults.get("excludeFeatures"))
 
-    # Resolve per-scenario merged configs & validate species resources
     scenario_configs: Dict[str, dict] = {}
     species_resources: Dict[str, dict] = {}
 
@@ -408,9 +566,25 @@ def main(args=None) -> dict:
         sc = dict(defaults)
         sp_raw = species_cfgs.get(sp_key, {})
         md_raw = model_cfgs.get(model_key, {})
-        sc.update(sp_raw)
+        # Copy scalar species/model settings without clobbering resolution-specific paths or binSize
+        for k_sp, v_sp in sp_raw.items():
+            if k_sp not in ("resolutions", "dataDir", "chromatinDir", "splitFile", "binSize"):
+                sc[k_sp] = v_sp
         sc.update(md_raw)
-        # CLI explicit overrides take precedence over species/model-specific config entries
+        data_dir_s, chrom_dir_s, split_file_s = _resolve_species_paths_for_binsize(
+            species_key=sp_key,
+            sp_raw=sp_raw,
+            bin_size=bin_size,
+            data_overrides=data_overrides,
+            chrom_overrides=chrom_overrides,
+            split_overrides=split_overrides,
+        )
+        sc["binSize"] = int(bin_size)
+        sc["binSizeTag"] = bin_tag
+        sc["dataDir"] = data_dir_s
+        sc["chromatinDir"] = chrom_dir_s
+        sc["splitFile"] = split_file_s
+
         for k, v in global_override_keys.items():
             if v is not None:
                 sc[k] = v
@@ -434,6 +608,7 @@ def main(args=None) -> dict:
             species_resources[sp_key] = _validate_species_resources(
                 species_key=sp_key,
                 sp_cfg=ref_sc,
+                bin_size=bin_size,
                 feature_set=ref_sc["featureSet"],
                 include_indicators=bool(ref_sc["includeIndicators"]),
                 exclude_features=ref_sc["excludeFeatures"],
@@ -442,14 +617,15 @@ def main(args=None) -> dict:
 
     if parsed.dryRun:
         print("=" * 72)
-        print("4-SCENARIO BENCHMARK DRY-RUN REPORT")
+        print(f"4-SCENARIO BENCHMARK DRY-RUN REPORT [{bin_tag} / {bin_size} bp]")
         print(f"Output Root: {output_root}")
+        print(f"Resolution : {bin_tag} ({bin_size} bp)")
         print(f"Scenarios  : {selected_scenarios}")
         print(f"Stages     : {stages}")
         print("=" * 72)
         for sp_key, res in species_resources.items():
             status_tag = "READY" if res["ready"] else f"MISSING ({'; '.join(res['missing'])})"
-            print(f"\n[SPECIES: {sp_key.upper()}] {res['label']} -> {status_tag}")
+            print(f"\n[SPECIES: {sp_key.upper()}] {res['label']} ({bin_tag}) -> {status_tag}")
             print(f"  dataDir      : {res['data_dir']}")
             print(f"  chromatinDir : {res['chromatin_dir']}")
             print(f"  splitFile    : {res['split_file']}")
@@ -472,12 +648,19 @@ def main(args=None) -> dict:
         print("\n[PLANNED SCENARIOS]")
         for sid in selected_scenarios:
             sc = scenario_configs[sid]
-            run_base, tr_dir, pr_dir = _resolve_scenario_dirs(sid, output_root, scenario_dir_overrides.get(sid))
+            run_base, _, _ = _resolve_scenario_dirs(sid, output_root, scenario_dir_overrides.get(sid), bin_size=bin_size)
             print(
-                f"  - {sid:16s} | model={sc['modelType']:9s} | featureSet={sc['featureSet']} "
+                f"  - {sid:16s} | res={bin_tag:6s} | model={sc['modelType']:9s} | featureSet={sc['featureSet']} "
                 f"| epochs={sc['epochs']} | binSize={sc['binSize']} | dir={run_base}"
             )
-        return {"dry_run": True, "species_resources": species_resources, "selected_scenarios": selected_scenarios}
+        return {
+            "dry_run": True,
+            "bin_size": int(bin_size),
+            "bin_tag": bin_tag,
+            "output_root": output_root,
+            "species_resources": species_resources,
+            "selected_scenarios": selected_scenarios,
+        }
 
     os.makedirs(output_root, exist_ok=True)
     scenario_statuses: Dict[str, str] = {}
@@ -486,7 +669,9 @@ def main(args=None) -> dict:
     for sid in ALL_SCENARIOS:
         sc = scenario_configs[sid]
         sp_key = sc["species"]
-        run_base, train_dir, pred_dir = _resolve_scenario_dirs(sid, output_root, scenario_dir_overrides.get(sid))
+        run_base, train_dir, pred_dir = _resolve_scenario_dirs(
+            sid, output_root, scenario_dir_overrides.get(sid), bin_size=bin_size
+        )
         res = species_resources.get(sp_key)
 
         if sid not in selected_scenarios:
@@ -507,9 +692,9 @@ def main(args=None) -> dict:
             continue
 
         need_exec = ("train" in stages) or ("predict" in stages)
-        has_preexisting = bool(scenario_dir_overrides.get(sid)) and _predictions_exist(pred_dir)
+        has_preexisting = bool(scenario_dir_overrides.get(sid)) and _predictions_exist(pred_dir, train_dir, bin_size)
         if need_exec and (res is None or not res["ready"]) and not has_preexisting:
-            msg = f"[{sid}] Required data missing: {res['missing'] if res else 'unknown'}"
+            msg = f"[{sid} @ {bin_tag}] Required data missing: {res['missing'] if res else 'unknown'}"
             if parsed.skipMissingData:
                 print(f"[SKIP-MISSING] {msg}", flush=True)
                 scenario_statuses[sid] = "skipped_missing_data"
@@ -533,28 +718,28 @@ def main(args=None) -> dict:
         n_feat_sel = res["feature_pack_info"]["n_features_selected"] if (res and res.get("feature_pack_info")) else None
 
         if "train" in stages:
-            if parsed.skipExisting and _checkpoint_exists(train_dir, sc["modelType"]):
-                print(f"[SKIP-EXISTING] [{sid}] Checkpoint already present in {train_dir}", flush=True)
+            if parsed.skipExisting and _checkpoint_exists(train_dir, sc["modelType"], expected_bin_size=bin_size):
+                print(f"[SKIP-EXISTING] [{sid} @ {bin_tag}] Checkpoint already present in {train_dir}", flush=True)
             else:
                 from . import training as hic_training
 
                 os.makedirs(train_dir, exist_ok=True)
                 train_argv = _build_train_argv(sc, res, train_dir)
-                print(f"\n>>> [{sid}] TRAINING -> {train_dir}", flush=True)
+                print(f"\n>>> [{sid} @ {bin_tag}] TRAINING -> {train_dir}", flush=True)
                 hic_training.main(train_argv)
                 _cleanup_file_handlers()
                 tf.keras.backend.clear_session()
                 gc.collect()
 
         if "predict" in stages:
-            if parsed.skipExisting and _predictions_exist(pred_dir):
-                print(f"[SKIP-EXISTING] [{sid}] Predictions already present in {pred_dir}", flush=True)
+            if parsed.skipExisting and _predictions_exist(pred_dir, train_dir, expected_bin_size=bin_size):
+                print(f"[SKIP-EXISTING] [{sid} @ {bin_tag}] Predictions already present in {pred_dir}", flush=True)
             else:
                 from . import predict as hic_predict
 
                 os.makedirs(pred_dir, exist_ok=True)
                 predict_argv = _build_predict_argv(sc, res, train_dir, pred_dir)
-                print(f"\n>>> [{sid}] PREDICT + EVAL -> {pred_dir}", flush=True)
+                print(f"\n>>> [{sid} @ {bin_tag}] PREDICT + EVAL -> {pred_dir}", flush=True)
                 hic_predict.main(predict_argv)
                 _cleanup_file_handlers()
                 tf.keras.backend.clear_session()
@@ -578,11 +763,13 @@ def main(args=None) -> dict:
 
     compare_result = None
     if "compare" in stages:
-        print("\n>>> RUNNING 4-SCENARIO COMPARISON ENGINE", flush=True)
+        print(f"\n>>> RUNNING 4-SCENARIO COMPARISON ENGINE [{bin_tag}]", flush=True)
         compare_result = evaluation.compare_four_scenarios(scenarios_for_eval, out_root=output_root)
 
     manifest = {
         "created_at": datetime.utcnow().isoformat(),
+        "bin_size": int(bin_size),
+        "bin_tag": bin_tag,
         "output_root": output_root,
         "selected_scenarios": selected_scenarios,
         "stages": stages,
@@ -593,13 +780,121 @@ def main(args=None) -> dict:
     manifest_path = os.path.join(output_root, "benchmark_manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2, default=str)
-    print(f"[BENCHMARK] Saved manifest -> {manifest_path}", flush=True)
+    print(f"[BENCHMARK] Saved manifest [{bin_tag}] -> {manifest_path}", flush=True)
 
     return {
         "dry_run": False,
+        "bin_size": int(bin_size),
+        "bin_tag": bin_tag,
         "manifest": manifest,
         "manifest_path": manifest_path,
         "comparison": compare_result,
+    }
+
+
+def main(args=None) -> dict:
+    parsed = parse_arguments().parse_args(args)
+    with open(parsed.config, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+
+    defaults = dict(cfg.get("defaults", {}))
+    species_cfgs = {k: dict(v) for k, v in cfg.get("species", {}).items()}
+    model_cfgs = {k: dict(v) for k, v in cfg.get("models", {}).items()}
+
+    supported_bins = [utils.parseBinSize(b) for b in defaults.get("supportedBinSizes", list(utils.SUPPORTED_BIN_SIZES))]
+    default_bin = utils.parseBinSize(defaults.get("binSize", 250000))
+    bin_sizes = _parse_bin_sizes(parsed.binSize, parsed.binSizes, default_bin, supported_bins)
+
+    data_overrides = _parse_kv_overrides(parsed.speciesDataDir)
+    chrom_overrides = _parse_kv_overrides(parsed.speciesChromatinDir)
+    split_overrides = _parse_kv_overrides(parsed.speciesSplitFile)
+    scenario_dir_overrides = _parse_kv_overrides(parsed.scenarioDir)
+
+    selected_scenarios = _expand_scenario_tokens(parsed.scenarios)
+    stages = _parse_stages(parsed.stages)
+
+    # Single-resolution execution (preserves exact flat outputRoot behavior when --outputRoot is explicit)
+    if len(bin_sizes) == 1:
+        b_sz = bin_sizes[0]
+        b_tag = utils.formatBinSizeTag(b_sz)
+        if parsed.outputRoot:
+            eff_root = os.path.abspath(_format_path_template(parsed.outputRoot, b_sz))
+        else:
+            eff_root = os.path.abspath(os.path.join(_DEFAULT_OUTPUT_BASE, b_tag))
+        return _run_single_binsize(
+            bin_size=b_sz,
+            output_root=eff_root,
+            base_defaults=defaults,
+            species_cfgs=species_cfgs,
+            model_cfgs=model_cfgs,
+            data_overrides=data_overrides,
+            chrom_overrides=chrom_overrides,
+            split_overrides=split_overrides,
+            scenario_dir_overrides=scenario_dir_overrides,
+            selected_scenarios=selected_scenarios,
+            stages=stages,
+            parsed=parsed,
+        )
+
+    # Multi-resolution sweep (e.g. --binSizes 50kb 100kb 250kb or --binSize all)
+    multi_root = os.path.abspath(parsed.outputRoot if parsed.outputRoot else _DEFAULT_OUTPUT_BASE)
+    res_outputs: Dict[str, dict] = {}
+    for b_sz in bin_sizes:
+        b_tag = utils.formatBinSizeTag(b_sz)
+        sub_root = os.path.join(multi_root, b_tag)
+        res_outputs[b_tag] = _run_single_binsize(
+            bin_size=b_sz,
+            output_root=sub_root,
+            base_defaults=defaults,
+            species_cfgs=species_cfgs,
+            model_cfgs=model_cfgs,
+            data_overrides=data_overrides,
+            chrom_overrides=chrom_overrides,
+            split_overrides=split_overrides,
+            scenario_dir_overrides=scenario_dir_overrides,
+            selected_scenarios=selected_scenarios,
+            stages=stages,
+            parsed=parsed,
+        )
+
+    if parsed.dryRun:
+        return {
+            "dry_run": True,
+            "multi_resolution": True,
+            "bin_sizes": bin_sizes,
+            "resolutions": res_outputs,
+            "selected_scenarios": selected_scenarios,
+        }
+
+    multires_cmp = None
+    if "compare" in stages:
+        print("\n>>> RUNNING MULTI-RESOLUTION (50kb / 100kb / 250kb) COMPARISON ENGINE", flush=True)
+        multires_cmp = evaluation.compare_multi_resolution_benchmarks(res_outputs, out_root=multi_root)
+
+    os.makedirs(multi_root, exist_ok=True)
+    multi_manifest = {
+        "created_at": datetime.utcnow().isoformat(),
+        "multi_resolution": True,
+        "bin_sizes": bin_sizes,
+        "bin_tags": [utils.formatBinSizeTag(b) for b in bin_sizes],
+        "output_root": multi_root,
+        "selected_scenarios": selected_scenarios,
+        "stages": stages,
+        "resolutions": {k: v["manifest"] for k, v in res_outputs.items()},
+        "multires_comparison_files": multires_cmp["files"] if multires_cmp else {},
+    }
+    manifest_path = os.path.join(multi_root, "benchmark_multires_manifest.json")
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        json.dump(multi_manifest, fh, indent=2, default=str)
+    print(f"[BENCHMARK] Saved multi-resolution manifest -> {manifest_path}", flush=True)
+
+    return {
+        "dry_run": False,
+        "multi_resolution": True,
+        "manifest": multi_manifest,
+        "manifest_path": manifest_path,
+        "resolutions": res_outputs,
+        "multires_comparison": multires_cmp,
     }
 
 

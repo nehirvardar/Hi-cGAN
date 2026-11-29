@@ -173,8 +173,8 @@ def parse_arguments(args=None):
                         type=int, default=16,
                         help="Stride in bins for 'grid' windowMode (default: 16).")
     parser.add_argument("--binSize", "-b", required=False,
-                        type=int, default=250000,
-                        help="Bin size in bp when loading .npz matrices that do not store bin size internally (default: 250000).")
+                        type=utils.parseBinSize, default=250000,
+                        help="Bin size in bp or shorthand like 50kb/100kb/250kb (default: 250000).")
     parser.add_argument("--targetNorm", "-tn", required=False,
                         type=str, choices=["p99_log10", "minmax_log1p", "unit_range", "none"],
                         default="p99_log10",
@@ -937,6 +937,9 @@ def main(args=None):
             args.modelType = str(loaded_meta["modelType"]).lower()
 
     modelType = str(args.modelType or "diffusion").strip().lower()
+    args.binSize = utils.parseBinSize(args.binSize if args.binSize is not None else (loaded_meta.get("binSize", 250000) if loaded_meta else 250000))
+    eff_species = str(args.species or (loaded_meta.get("species") if loaded_meta else None) or "human").strip().lower()
+    default_sp_paths = utils.resolveDefaultSpeciesPaths(eff_species, args.binSize)
     need_raw_sources = (not args.trainOnly) or (args.targetValueRange and str(args.targetValueRange).lower() == "auto")
 
     # Resolve splitFile for trainingChromosomes and validationChromosomes when omitted
@@ -946,7 +949,9 @@ def main(args=None):
                 raise SystemExit(f"Aborting. Provided --splitFile not found: {args.splitFile}")
             resolved_split = args.splitFile
         else:
-            split_candidates = ["data/human/splits.txt", "hicgan/data/splits.txt", "data/splits.txt"]
+            split_candidates = [default_sp_paths["split_file"]]
+            if eff_species == "human":
+                split_candidates.extend(["data/human/splits.txt", "hicgan/data/splits.txt", "data/splits.txt"])
             resolved_split = next((p for p in split_candidates if p and os.path.exists(p)), None)
         if resolved_split is None:
             raise SystemExit(
@@ -963,20 +968,22 @@ def main(args=None):
     # Resolve dataDir for trainingMatrices and validationMatrices when omitted
     if need_raw_sources and (args.trainingMatrices is None or args.validationMatrices is None):
         if args.dataDir:
-            if not os.path.exists(args.dataDir):
-                raise SystemExit(f"Aborting. Provided --dataDir not found: {args.dataDir}")
+            if not os.path.exists(args.dataDir) or (os.path.isdir(args.dataDir) and not utils.isNpzMatrixSource(args.dataDir)):
+                raise SystemExit(f"Aborting. Provided --dataDir not found or contains no .npz matrices: {args.dataDir}")
             resolved_data = args.dataDir
         else:
-            data_candidates = [
-                "data/human/rna_gt",
-                "hicgan/data/rna_gt",
-                "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count",
-            ]
-            resolved_data = next((p for p in data_candidates if p and os.path.exists(p)), None)
+            data_candidates = [default_sp_paths["data_dir"]]
+            if eff_species == "human" and args.binSize == 250000:
+                data_candidates.extend([
+                    "data/human/rna_gt",
+                    "hicgan/data/rna_gt",
+                    "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count",
+                ])
+            resolved_data = next((p for p in data_candidates if p and os.path.exists(p) and utils.isNpzMatrixSource(p)), None)
         if resolved_data is None:
             raise SystemExit(
-                "Aborting. Provide --trainingMatrices (-tm) and --validationMatrices (-vm), "
-                "or provide --dataDir (-d) pointing to the target .npz directory."
+                f"Aborting. Target .npz matrices for species='{eff_species}' at binSize={utils.formatBinSizeTag(args.binSize)} "
+                f"not found (expected {default_sp_paths['data_dir']}). Provide --dataDir (-d) or --trainingMatrices (-tm)."
             )
         if args.trainingMatrices is None:
             args.trainingMatrices = [resolved_data]
@@ -985,7 +992,9 @@ def main(args=None):
 
     # Auto-resolve feature_pack directory ONLY when chromatin folders are completely omitted and inputMode is not random2d
     if (not args.trainOnly) and args.inputMode != "random2d" and (not args.trainingChromatinFolders or not args.validationChromatinFolders):
-        fp_candidates = ["data/human/feature_pack", "data/feature_paketi_20261029", "data/feature_pack"]
+        fp_candidates = [default_sp_paths["chromatin_dir"]]
+        if eff_species == "human" and args.binSize == 250000:
+            fp_candidates.extend(["data/human/feature_pack", "data/feature_paketi_20261029", "data/feature_pack"])
         resolved_fp = next((p for p in fp_candidates if os.path.exists(p) and featurePack.is_feature_pack_source(p)), None)
         if resolved_fp is not None:
             if not args.trainingChromatinFolders:

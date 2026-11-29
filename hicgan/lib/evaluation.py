@@ -2655,10 +2655,13 @@ def compare_four_scenarios(
         m = sc.get("meta") or {}
         excl_norm = featurePack.parse_exclude_features(m.get("excludeFeatures", sc.get("exclude_features")))
         n_feat = m.get("selectedFeatureCount", sc.get("n_features"))
+        b_bp = utils.parseBinSize(m.get("binSize", sc.get("bin_size", 250000)))
         return {
             "Scenario": sid,
             "Species": species_labels.get(sc.get("species", ""), sc.get("species", "")),
             "Model": "cGAN" if sc.get("model_type") == "cgan" else "Diffusion",
+            "BinSize": int(b_bp),
+            "BinSize_Tag": utils.formatBinSizeTag(b_bp),
             "Status": status_str,
             "FeatureSet": m.get("featureSet", sc.get("feature_set", "")),
             "IncludeIndicators": m.get("includeIndicators", sc.get("include_indicators", False)),
@@ -3025,7 +3028,7 @@ def compare_four_scenarios(
         "",
     ]
     display_cols = [
-        "Scenario", "Species", "Model", "Status", "FeatureSet", "N_Features",
+        "Scenario", "Species", "Model", "BinSize_Tag", "Status", "FeatureSet", "N_Features",
         "N_Test_Chroms", "Fair_Within_Species", "Pearson_AUC_mean", "Spearman_AUC_mean",
         "DistStrat_Pearson_raw_mean", "TAD_Pearson_mean", "TAD_MSE_mean",
         "MAE_raw_mean", "SSIM_log1p_mean",
@@ -3097,7 +3100,127 @@ def compare_four_scenarios(
     }
 
 
+def compare_multi_resolution_benchmarks(resolution_results: dict, out_root: str) -> dict:
+    """
+    Aggregate per-resolution 4-scenario summaries (e.g. 50kb, 100kb, 250kb) into a unified
+    cross-resolution comparison directory `<out_root>/comparison_multires`.
+    """
+    from . import utils
+
+    multires_dir = os.path.join(out_root, "comparison_multires")
+    os.makedirs(multires_dir, exist_ok=True)
+
+    frames = []
+    for bin_tag, res_obj in resolution_results.items():
+        cmp_obj = res_obj.get("comparison") if isinstance(res_obj, dict) else None
+        if cmp_obj is not None and isinstance(cmp_obj.get("summary_df"), pd.DataFrame):
+            df_part = cmp_obj["summary_df"].copy()
+            if "BinSize_Tag" not in df_part.columns:
+                df_part["BinSize_Tag"] = str(bin_tag)
+            frames.append(df_part)
+
+    df_all = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    summary_csv = os.path.join(multires_dir, "benchmark_multires_summary.csv")
+    summary_json = os.path.join(multires_dir, "benchmark_multires_summary.json")
+    metrics_png = os.path.join(multires_dir, "comparison_multires_metrics.png")
+    report_md = os.path.join(multires_dir, "benchmark_multires_report.md")
+
+    df_all.to_csv(summary_csv, index=False)
+    with open(summary_json, "w", encoding="utf-8") as fh:
+        json.dump(df_all.to_dict(orient="records") if not df_all.empty else [], fh, indent=2, default=str)
+
+    # Multi-resolution bar chart across bin sizes for completed runs
+    if not df_all.empty and "Status" in df_all.columns:
+        df_done = df_all[df_all["Status"] == "completed"].copy()
+    else:
+        df_done = pd.DataFrame()
+
+    fig, axes = plt.subplots(1, 3, figsize=(16, 5.2))
+    plot_specs = [
+        ("Pearson_AUC_mean", "Pearson AUC (↑)"),
+        ("Spearman_AUC_mean", "Spearman AUC (↑)"),
+        ("TAD_Pearson_mean", "TAD Pearson r (↑)"),
+    ]
+    colors = {
+        "human_cgan": "#ff7f0e",
+        "human_diffusion": "#1f77b4",
+        "mouse_cgan": "#d62728",
+        "mouse_diffusion": "#2ca02c",
+    }
+    if not df_done.empty and "BinSize" in df_done.columns:
+        bin_tags_ordered = [
+            utils.formatBinSizeTag(b)
+            for b in sorted(df_done["BinSize"].dropna().astype(int).unique())
+        ]
+        scen_present = [s for s in ("human_cgan", "human_diffusion", "mouse_cgan", "mouse_diffusion") if s in set(df_done["Scenario"])]
+        x = np.arange(len(bin_tags_ordered), dtype=np.float64)
+        width = 0.8 / max(len(scen_present), 1)
+        for ax, (col, title) in zip(axes, plot_specs):
+            for idx, sid in enumerate(scen_present):
+                vals = []
+                for btag in bin_tags_ordered:
+                    sub = df_done[(df_done["Scenario"] == sid) & (df_done["BinSize_Tag"] == btag)]
+                    vals.append(float(sub[col].iloc[0]) if (not sub.empty and col in sub.columns) else np.nan)
+                offset = (idx - (len(scen_present) - 1) / 2.0) * width
+                ax.bar(x + offset, vals, width=width * 0.92, label=sid, color=colors.get(sid, "#7f7f7f"))
+            ax.set_xticks(x)
+            ax.set_xticklabels(bin_tags_ordered)
+            ax.set_xlabel("Bin Boyutu (Resolution)")
+            ax.set_title(title, fontweight="bold")
+            ax.grid(axis="y", alpha=0.3)
+        axes[0].legend(fontsize=8.5, loc="best")
+    else:
+        for ax, (_, title) in zip(axes, plot_specs):
+            ax.text(0.5, 0.5, "Tamamlanmış koşu yok", ha="center", va="center", transform=ax.transAxes)
+            ax.set_title(title, fontweight="bold")
+    fig.suptitle("Çoklu Çözünürlük (50kb / 100kb / 250kb) Benchmark Karşılaştırması", fontsize=13, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(metrics_png, dpi=160)
+    plt.close(fig)
+
+    lines = [
+        "# Çoklu Çözünürlük (`50kb` / `100kb` / `250kb`) Benchmark Raporu",
+        "",
+        "## Birleşik Özet Tablosu",
+        "",
+    ]
+    if not df_all.empty:
+        disp_cols = [
+            "BinSize_Tag", "Scenario", "Species", "Model", "Status", "FeatureSet", "N_Features",
+            "N_Test_Chroms", "Pearson_AUC_mean", "Spearman_AUC_mean",
+            "TAD_Pearson_mean", "TAD_MSE_mean", "MAE_raw_mean", "Delta_Diff_minus_cGAN_Pearson_AUC",
+        ]
+        df_d = df_all[[c for c in disp_cols if c in df_all.columns]].copy()
+        lines.append("| " + " | ".join(df_d.columns) + " |")
+        lines.append("| " + " | ".join(["---"] * len(df_d.columns)) + " |")
+        for _, r in df_d.iterrows():
+            cells = []
+            for col in df_d.columns:
+                v = r[col]
+                if isinstance(v, float):
+                    cells.append("N/A" if np.isnan(v) else f"{v:.4f}")
+                else:
+                    cells.append(str(v))
+            lines.append("| " + " | ".join(cells) + " |")
+    else:
+        lines.append("Henüz özetlenecek senaryo çıktısı bulunamadı.")
+
+    with open(report_md, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+    return {
+        "summary_df": df_all,
+        "files": {
+            "summary_csv": summary_csv,
+            "summary_json": summary_json,
+            "metrics_png": metrics_png,
+            "report_md": report_md,
+        },
+    }
+
+
 if __name__ == "__main__":
+    from . import utils
     import argparse
     parser = argparse.ArgumentParser(description="Compare Phase 1 cGAN and Phase 2 Diffusion predictions fairly.")
     parser.add_argument("--cganDir", required=True, help="cGAN run directory or predict_run/npz_matrices directory")
@@ -3105,7 +3228,7 @@ if __name__ == "__main__":
     parser.add_argument("--gtDir", required=True, help="Ground-truth .npz matrices directory")
     parser.add_argument("--outDir", required=True, help="Output directory for comparison CSVs, JSON audit, and plots")
     parser.add_argument("--chroms", nargs="*", default=None, help="Optional chromosome filter (e.g. 2 6 12)")
-    parser.add_argument("--binSize", type=int, default=250000, help="Bin size in bp (default: 250000)")
+    parser.add_argument("--binSize", type=utils.parseBinSize, default=250000, help="Bin size in bp or shorthand like 50kb/100kb/250kb (default: 250000)")
     parser.add_argument("--cganName", default="Phase 1: cGAN (rna-cgan-clean)", help="Display name for cGAN")
     parser.add_argument("--diffusionName", default="Phase 2: Diffusion (rna-diffusion-clean)", help="Display name for Diffusion")
     parser.add_argument("--chromatinDir", default=None, help="Optional chromatin feature pack directory")

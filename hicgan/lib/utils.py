@@ -18,6 +18,7 @@ from sklearn import metrics as metrics
 import traceback
 
 
+import argparse
 import re
 import hashlib
 import json
@@ -64,6 +65,80 @@ def isNpzMatrixSource(pPath):
             if fname.endswith(".npz"):
                 return True
     return False
+
+
+SUPPORTED_BIN_SIZES = (50000, 100000, 250000)
+
+
+class _BinSizeValueError(ValueError, argparse.ArgumentTypeError):
+    """Error type accepted by both standard Python callers (ValueError) and argparse."""
+
+
+def parseBinSize(pVal) -> int:
+    """
+    Parse a genomic bin size specification into integer base pairs (bp).
+    Accepts integers or human-readable tokens such as:
+      - 50000, '50000', '50000bp', '50k', '50kb' -> 50000
+      - 100000, '100000', '100k', '100kb' -> 100000
+      - 250000, '250000', '250k', '250kb' -> 250000
+      - '1m', '1mb' -> 1000000
+    """
+    if pVal is None or isinstance(pVal, bool):
+        raise _BinSizeValueError(f"Invalid binSize: {pVal!r}")
+    if isinstance(pVal, (int, np.integer)):
+        val = int(pVal)
+        if val <= 0:
+            raise _BinSizeValueError(f"binSize must be positive, got {val}")
+        return val
+    raw = str(pVal).strip().lower().replace("_", "").replace(" ", "")
+    if not raw:
+        raise _BinSizeValueError("Empty binSize string")
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(bp|kb|k|mb|m)?", raw)
+    if not m:
+        raise _BinSizeValueError(
+            f"Unrecognized binSize={pVal!r}. Examples: 50000, 50k, 50kb, 100k, 100kb, 250k, 250kb."
+        )
+    num = float(m.group(1))
+    unit = m.group(2) or "bp"
+    if unit in ("k", "kb"):
+        bp = int(round(num * 1000.0))
+    elif unit in ("m", "mb"):
+        bp = int(round(num * 1000000.0))
+    else:
+        bp = int(round(num))
+    if bp <= 0:
+        raise _BinSizeValueError(f"binSize must be positive, got {bp} from {pVal!r}")
+    return bp
+
+
+def formatBinSizeTag(pBinSize) -> str:
+    """Format a binSize into canonical folder tag ('50kb', '100kb', '250kb', etc.)."""
+    bp = parseBinSize(pBinSize)
+    if bp % 1000 == 0:
+        return f"{bp // 1000}kb"
+    return f"{bp}bp"
+
+
+def resolveDefaultSpeciesPaths(pSpecies: str = "human", pBinSize=250000, pRepoRoot: str = None) -> dict:
+    """
+    Return canonical multi-resolution paths under `data/<species>/<binSizeTag>/{rna_gt,feature_pack}`
+    and `data/<species>/splits.txt` (preferring `<binSizeTag>/splits.txt` if present).
+    """
+    sp = str(pSpecies or "human").strip().lower()
+    bp = parseBinSize(pBinSize)
+    tag = formatBinSizeTag(bp)
+    base_prefix = os.path.join(pRepoRoot, "data", sp) if pRepoRoot else os.path.join("data", sp)
+    res_split = os.path.join(base_prefix, tag, "splits.txt")
+    shared_split = os.path.join(base_prefix, "splits.txt")
+    split_file = res_split if os.path.isfile(res_split) else shared_split
+    return {
+        "species": sp,
+        "bin_size": bp,
+        "bin_tag": tag,
+        "data_dir": os.path.join(base_prefix, tag, "rna_gt"),
+        "chromatin_dir": os.path.join(base_prefix, tag, "feature_pack"),
+        "split_file": split_file,
+    }
 
 
 def inferBinSizeFromPath(pPath, pDefaultBinSize=250000):

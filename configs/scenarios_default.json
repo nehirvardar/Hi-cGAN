@@ -1,6 +1,7 @@
 {
   "defaults": {
     "binSize": 250000,
+    "supportedBinSizes": [50000, 100000, 250000],
     "windowSize": 64,
     "gridStride": 16,
     "windowMode": "grid",
@@ -24,17 +25,53 @@
   "species": {
     "human": {
       "label": "Human (GRCh38)",
-      "dataDir": "data/human/rna_gt",
-      "chromatinDir": "data/human/feature_pack",
       "splitFile": "data/human/splits.txt",
-      "binSize": 250000
+      "dataDirTemplate": "data/human/{binSizeTag}/rna_gt",
+      "chromatinDirTemplate": "data/human/{binSizeTag}/feature_pack",
+      "dataDir": "data/human/250kb/rna_gt",
+      "chromatinDir": "data/human/250kb/feature_pack",
+      "resolutions": {
+        "50kb": {
+          "binSize": 50000,
+          "dataDir": "data/human/50kb/rna_gt",
+          "chromatinDir": "data/human/50kb/feature_pack"
+        },
+        "100kb": {
+          "binSize": 100000,
+          "dataDir": "data/human/100kb/rna_gt",
+          "chromatinDir": "data/human/100kb/feature_pack"
+        },
+        "250kb": {
+          "binSize": 250000,
+          "dataDir": "data/human/250kb/rna_gt",
+          "chromatinDir": "data/human/250kb/feature_pack"
+        }
+      }
     },
     "mouse": {
       "label": "Mouse (mm10)",
-      "dataDir": "data/mouse/rna_gt",
-      "chromatinDir": "data/mouse/feature_pack",
       "splitFile": "data/mouse/splits.txt",
-      "binSize": 250000
+      "dataDirTemplate": "data/mouse/{binSizeTag}/rna_gt",
+      "chromatinDirTemplate": "data/mouse/{binSizeTag}/feature_pack",
+      "dataDir": "data/mouse/250kb/rna_gt",
+      "chromatinDir": "data/mouse/250kb/feature_pack",
+      "resolutions": {
+        "50kb": {
+          "binSize": 50000,
+          "dataDir": "data/mouse/50kb/rna_gt",
+          "chromatinDir": "data/mouse/50kb/feature_pack"
+        },
+        "100kb": {
+          "binSize": 100000,
+          "dataDir": "data/mouse/100kb/rna_gt",
+          "chromatinDir": "data/mouse/100kb/feature_pack"
+        },
+        "250kb": {
+          "binSize": 250000,
+          "dataDir": "data/mouse/250kb/rna_gt",
+          "chromatinDir": "data/mouse/250kb/feature_pack"
+        }
+      }
     }
   },
   "models": {

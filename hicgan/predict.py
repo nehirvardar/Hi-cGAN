@@ -123,8 +123,8 @@ def parse_arguments(args=None):
                         default=10, 
                         help="Multiplier for scaling the predicted coolers")
     parser.add_argument("--binSize", "-b", required=False,
-                        type=int, default=250000,
-                        help="Bin size in bp (default: 250000)")
+                        type=utils.parseBinSize, default=None,
+                        help="Bin size in bp or shorthand like 50kb/100kb/250kb (defaults to trained model metadata or 250000).")
     parser.add_argument("--batchSize", "-bs", required=False,
                         type=int,
                         default=32, 
@@ -188,8 +188,12 @@ def createDataContainer(pChromNameList, pOutputFolder, pChromatinFolder, pBinSiz
     testdataContainerList = []
     chromSizesSource = chromSizesPath or pChromatinFolder
     if inputMode == "random2d" and chromSizesSource is None:
-        for defaultNpzDir in ("data/human/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"):
-            if os.path.exists(defaultNpzDir):
+        default_gt_res = utils.resolveDefaultSpeciesPaths("human", pBinSize or 250000)["data_dir"]
+        cand_gt_dirs = [default_gt_res]
+        if (pBinSize or 250000) == 250000:
+            cand_gt_dirs.extend(["data/human/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"])
+        for defaultNpzDir in cand_gt_dirs:
+            if os.path.exists(defaultNpzDir) and utils.isNpzMatrixSource(defaultNpzDir):
                 chromSizesSource = defaultNpzDir
                 log.info("[PREDICT-DATA] Using default chromosome sizes source: %s", chromSizesSource)
                 break
@@ -277,8 +281,13 @@ def createDataContainer(pChromNameList, pOutputFolder, pChromatinFolder, pBinSiz
         if not container0.checkCompatibility(container):
             msg = "Aborting. Incompatible data"
             raise SystemExit(msg)
-        tfRecordFilenames.append(container.writeTFRecord(pOutputFolder=pOutputFolder,
-                                                        pRecordSize=None)[0])
+        written_records = container.writeTFRecord(
+            pOutputFolder=pOutputFolder,
+            pRecordSize=2000,
+            pSaveMemory=True,
+            pThreads=1,
+        )
+        tfRecordFilenames.append(written_records[0] if len(written_records) == 1 else written_records)
         sampleSizeList.append(int(np.ceil(container.getNumberSamples() / batchSize)))
         nr_bins_chrom = container.FactorDataArray.shape[0] if container.FactorDataArray is not None else 0
         orig_bins_chrom = container.original_num_bins if container.original_num_bins is not None else nr_bins_chrom
@@ -292,6 +301,8 @@ def createDataContainer(pChromNameList, pOutputFolder, pChromatinFolder, pBinSiz
         windowStartsList.append(None if container.sampleIndices is None
                                 else np.asarray(container.sampleIndices, dtype=np.int64))
         windowCoordsList.append(container.getWindowCoordinates())
+        if container is not container0:
+            container.unloadData()
         keptContainers.append(container)
 
     if container0 is None:
@@ -302,8 +313,7 @@ def createDataContainer(pChromNameList, pOutputFolder, pChromatinFolder, pBinSiz
         raise SystemExit(msg)
 
     nr_factors = container0.nr_factors
-    for container in keptContainers:
-        container.unloadData()
+    container0.unloadData()
     return (
         keptContainers,
         tfRecordFilenames,
@@ -322,14 +332,14 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
     predictionChromosomes = pPredictionChromosomes
     outputFolder = pOutputFolder
     multiplier = pMultiplier
-    binSize = pBinSize if pBinSize is not None else 250000
+    binSize = utils.parseBinSize(pBinSize) if pBinSize is not None else 250000
     batchSize = pBatchSize
     windowSize = pWindowSize if pWindowSize is not None else 64
 
-    if pDataDir is not None and not os.path.exists(pDataDir):
-        raise FileNotFoundError(f"Explicitly provided --dataDir does not exist: {pDataDir}")
-    if pGtDir is not None and not os.path.exists(pGtDir):
-        raise FileNotFoundError(f"Explicitly provided --gtDir does not exist: {pGtDir}")
+    if pDataDir is not None and (not os.path.exists(pDataDir) or (os.path.isdir(pDataDir) and not utils.isNpzMatrixSource(pDataDir))):
+        raise FileNotFoundError(f"Explicitly provided --dataDir does not exist or contains no .npz matrices: {pDataDir}")
+    if pGtDir is not None and (not os.path.exists(pGtDir) or (os.path.isdir(pGtDir) and not utils.isNpzMatrixSource(pGtDir))):
+        raise FileNotFoundError(f"Explicitly provided --gtDir does not exist or contains no .npz matrices: {pGtDir}")
     if pSplitFile is not None and not os.path.exists(pSplitFile):
         raise FileNotFoundError(f"Explicitly provided --splitFile does not exist: {pSplitFile}")
 
@@ -378,6 +388,15 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
             except Exception as exc:
                 log.debug("Could not read metadata from %s: %s", candidateMeta, str(exc))
 
+    if isinstance(meta_obj, dict):
+        if pBinSize is None and meta_obj.get("binSize") is not None:
+            binSize = utils.parseBinSize(meta_obj["binSize"])
+        if pWindowSize is None and meta_obj.get("windowSize") is not None:
+            windowSize = int(meta_obj["windowSize"])
+
+    eff_species = str((meta_obj.get("species") if isinstance(meta_obj, dict) else None) or "human").strip().lower()
+    default_sp_paths = utils.resolveDefaultSpeciesPaths(eff_species, binSize)
+
     resolvedModelType = str(pModelType).strip().lower() if pModelType else None
     if resolvedModelType is None and isinstance(meta_obj, dict) and meta_obj.get("modelType"):
         resolvedModelType = str(meta_obj["modelType"]).strip().lower()
@@ -415,7 +434,12 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
 
     # Resolve predictionChromosomes from splitFile when omitted
     if not predictionChromosomes:
-        split_candidates = [pSplitFile] if pSplitFile else ["data/human/splits.txt", "hicgan/data/splits.txt", "data/splits.txt"]
+        if pSplitFile:
+            split_candidates = [pSplitFile]
+        else:
+            split_candidates = [default_sp_paths["split_file"]]
+            if eff_species == "human":
+                split_candidates.extend(["data/human/splits.txt", "hicgan/data/splits.txt", "data/splits.txt"])
         resolved_split = next((p for p in split_candidates if p and os.path.exists(p)), None)
         if resolved_split is None:
             if pMode in ("predict", "make-matrix"):
@@ -433,17 +457,24 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
                 predictionChromosomes = splits_map.get(split_key, splits_map["test"])
             log.info("[PREDICT-SPLIT] Loaded %s chromosomes from %s: %s", split_key, resolved_split, predictionChromosomes)
 
-    # Resolve chromSizesPath / dataDir (do NOT fall back to human defaults when explicit dataDir/gtDir were supplied)
+    # Resolve chromSizesPath / dataDir (do NOT fall back to human/250kb defaults when explicit paths or other binSizes are requested)
     if pChromSizesPath is None:
         if pDataDir is not None or pGtDir is not None:
             data_candidates = [pDataDir, pGtDir]
         else:
-            data_candidates = ["data/human/rna_gt", "hicgan/data/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"]
-        pChromSizesPath = next((p for p in data_candidates if p and os.path.exists(p)), None)
+            data_candidates = [default_sp_paths["data_dir"]]
+            if eff_species == "human" and binSize == 250000:
+                data_candidates.extend(["data/human/rna_gt", "hicgan/data/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"])
+        pChromSizesPath = next(
+            (p for p in data_candidates if p and os.path.exists(p) and (not os.path.isdir(p) or utils.isNpzMatrixSource(p))),
+            None,
+        )
 
     # Auto-resolve feature_pack directory when predictionChromosomesFolders is omitted and inputMode is not random2d
     if not predictionChromosomesFolders and pInputMode != "random2d":
-        fp_candidates = ["data/human/feature_pack", "data/feature_paketi_20261029", "data/feature_pack"]
+        fp_candidates = [default_sp_paths["chromatin_dir"]]
+        if eff_species == "human" and binSize == 250000:
+            fp_candidates.extend(["data/human/feature_pack", "data/feature_paketi_20261029", "data/feature_pack"])
         resolved_fp = next((p for p in fp_candidates if os.path.exists(p) and featurePack.is_feature_pack_source(p)), None)
         if resolved_fp is not None:
             predictionChromosomesFolders = resolved_fp
@@ -733,6 +764,14 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
                   flush=True)
             rebuildPool = multiprocessing.get_context("spawn").Pool(processes=nRebuild)
 
+        def _remove_record_files(rec_entry):
+            if isinstance(rec_entry, (list, tuple)):
+                for rf in rec_entry:
+                    if rf and os.path.exists(rf):
+                        os.remove(rf)
+            elif rec_entry and os.path.exists(rec_entry):
+                os.remove(rec_entry)
+
         for idx, (record, container, nr_samples) in enumerate(
                 zip(tfRecordFilenames, testdataContainerList, sampleSizeList)):
             chrom = container.chromosome
@@ -785,8 +824,7 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
                     rebuildAsync.append(
                         (chrom, matrixFile, rebuildPool.apply_async(
                             utils.rebuildChromosomeFromGrid, (job,))))
-                if os.path.exists(record):
-                    os.remove(record)
+                _remove_record_files(record)
                 continue
 
             if useBand:
@@ -824,8 +862,7 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
                     rebuildAsync.append(
                         (chrom, matrixFile, rebuildPool.apply_async(
                             utils.rebuildChromosomeFromBand, (job,))))
-                if os.path.exists(record):
-                    os.remove(record)
+                _remove_record_files(record)
                 continue
 
             triu_r, triu_c = np.triu_indices(windowSize)
@@ -878,8 +915,7 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
                     (chrom, matrixFile, rebuildPool.apply_async(
                         utils.rebuildChromosomeToFile, (job,))))
 
-            if os.path.exists(record):
-                os.remove(record)
+            _remove_record_files(record)
         log.debug("Prediction on all chromosomes completed.")
         if rebuildPool is not None and not rebuildAsync:
             rebuildPool.terminate()
@@ -889,8 +925,7 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
 
         log.info("Cleaning up temporary files...")
         for tfrecordfile in tfRecordFilenames:
-            if os.path.exists(tfrecordfile):
-                os.remove(tfrecordfile)
+            _remove_record_files(tfrecordfile)
 
         chunkFormat = "grid" if isGridMode else ("band" if useBand else "windows")
         save_vars = {
@@ -1168,7 +1203,10 @@ def _run_unified_eval(
     if pGtDir is not None or pDataDir is not None:
         gt_candidates = [pGtDir, pDataDir]
     else:
-        gt_candidates = [pChromSizesPath, "data/human/rna_gt", "hicgan/data/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"]
+        default_gt = utils.resolveDefaultSpeciesPaths("human", binSize)["data_dir"]
+        gt_candidates = [pChromSizesPath, default_gt]
+        if binSize == 250000:
+            gt_candidates.extend(["data/human/rna_gt", "hicgan/data/rna_gt", "data/chrom_npz_homo_sapiens_GRCh38_250kb_tss_count"])
     resolved_gt = next((p for p in gt_candidates if p and os.path.exists(p) and utils.isNpzMatrixSource(p)), None)
     if resolved_gt is None:
         log.warning("[EVAL] Ground-truth .npz directory not found; skipping --runEval.")

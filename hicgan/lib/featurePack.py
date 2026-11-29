@@ -28,14 +28,20 @@ def _resolve_candidate_pack_path(pPath: str) -> str:
     norm = os.path.normpath(pPath)
     norm_l = norm.lower()
     base = os.path.basename(norm_l)
-    # Only fall back for legacy human folder alias (feature_paketi*); never redirect explicit mouse/other paths.
-    if base.startswith("feature_paket") and not any(tok in norm_l for tok in ("mouse", "mm10", "mm39")):
+    # Only fall back for legacy human 250kb folder alias (feature_paketi*);
+    # never redirect explicit mouse or explicit resolution (50kb / 100kb / etc.) paths.
+    has_other_res = bool(re.search(r"(?:^|[_\-/\\])(?!250\s*k)\d+\s*(?:kb|k|mb|bp)(?:[_\-/\\]|$)", norm_l))
+    if (
+        base.startswith("feature_paket")
+        and not has_other_res
+        and not any(tok in norm_l for tok in ("mouse", "mm10", "mm39"))
+    ):
         parent = os.path.dirname(norm) or "."
         alt = os.path.join(parent, "feature_pack")
         if os.path.exists(alt):
             return alt
         repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        for rel in (("data", "human", "feature_pack"), ("data", "feature_pack")):
+        for rel in (("data", "human", "250kb", "feature_pack"), ("data", "human", "feature_pack"), ("data", "feature_pack")):
             alt_repo = os.path.join(repo_root, *rel)
             if os.path.exists(alt_repo):
                 return alt_repo
