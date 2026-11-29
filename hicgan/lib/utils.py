@@ -141,6 +141,64 @@ def resolveDefaultSpeciesPaths(pSpecies: str = "human", pBinSize=250000, pRepoRo
     }
 
 
+def normalizeFlankPadChromosomes(pVal):
+    """
+    Normalize a flank-pad chromosome specification into:
+      - None: unspecified (caller decides default)
+      - []: explicitly disabled (tokens like 'none', 'off', 'false', 'no', '0')
+      - List[str]: cleaned chromosome tokens (e.g. ['all'] or ['21', '22'])
+    """
+    if pVal is None:
+        return None
+    if isinstance(pVal, str):
+        raw_items = re.split(r"[\s,]+", pVal.strip())
+    elif isinstance(pVal, (list, tuple, set)):
+        raw_items = []
+        for item in pVal:
+            if item is not None:
+                raw_items.extend(re.split(r"[\s,]+", str(item).strip()))
+    else:
+        raw_items = re.split(r"[\s,]+", str(pVal).strip())
+
+    tokens = [t.strip() for t in raw_items if t and t.strip()]
+    if not tokens:
+        return []
+    disable_tokens = {"none", "off", "false", "no", "0"}
+    if any(t.lower() in disable_tokens for t in tokens):
+        return []
+    return tokens
+
+
+def normalizeChromList(pVal):
+    """
+    Normalize a chromosome list (str with spaces/commas or sequence) into bare chromosome names
+    (with optional 'chr' prefix stripped), returning None if empty or disabled.
+    """
+    if pVal is None:
+        return None
+    if isinstance(pVal, str):
+        raw_items = re.split(r"[\s,]+", pVal.strip())
+    elif isinstance(pVal, (list, tuple, set)):
+        raw_items = []
+        for item in pVal:
+            if item is not None:
+                raw_items.extend(re.split(r"[\s,]+", str(item).strip()))
+    else:
+        raw_items = re.split(r"[\s,]+", str(pVal).strip())
+
+    out = []
+    seen = set()
+    for t in raw_items:
+        tok = t.strip()
+        if not tok or tok.lower() in ("none", "off", "false"):
+            continue
+        bare = tok.lstrip("chr")
+        if bare and bare not in seen:
+            seen.add(bare)
+            out.append(bare)
+    return out if out else None
+
+
 def inferBinSizeFromPath(pPath, pDefaultBinSize=250000):
     """Infer genomic binSize in bp from path tokens like '250kb', '10kb', '1mb', or fall back to default."""
     if pPath is not None:

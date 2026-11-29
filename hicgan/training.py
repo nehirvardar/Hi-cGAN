@@ -190,9 +190,9 @@ def parse_arguments(args=None):
                         action="store_true", default=False,
                         help="Apply log1p(x) transform to target matrices before [0, 1] scaling (inverted via expm1 in hicPredict).")
     parser.add_argument("--flankPadChromosomes", "-fpc", required=False,
-                        type=str, nargs='+', default=["all"],
-                        help="Chromosome names (e.g. 21 22 or 'all') to pad with +flankingSize zero bins at both start and end "
-                             "so that target windows cover the entire [0..n_bins) chromosome range (default: 'all').")
+                        type=str, nargs='+', default=None,
+                        help="Chromosome names (e.g. 21 22, 'all', or 'none' to disable) to pad with +flankingSize zero bins at both start and end "
+                             "so that target windows cover the entire [0..n_bins) chromosome range (default: 'all' unless maxBins/minRatio given).")
     parser.add_argument("--flankPadMaxBins", "-fpmb", required=False,
                         type=int, default=None,
                         help="Automatically apply start/end flank padding (+flankingSize at both ends) to any chromosome with "
@@ -202,8 +202,17 @@ def parse_arguments(args=None):
                         help="Automatically apply start/end flank padding (+flankingSize at both ends) to any chromosome whose "
                              "unpadded predictable bin ratio (n_bins - 2*flankingSize)/n_bins is below this threshold "
                              "(accepts [0, 1] fraction like 0.5 or percentage like 50).")
+    parser.add_argument("--padShortChromosomes", "-psc", dest="padShortChromosomes",
+                        action="store_true", default=True,
+                        help="Tail-pad short chromosomes with fewer than windowSize + 2*flankingSize bins (default: True).")
+    parser.add_argument("--noPadShortChromosomes", "-npsc", dest="padShortChromosomes",
+                        action="store_false",
+                        help="Disable tail zero-padding for short chromosomes.")
+    parser.add_argument("--filterEmptyWindows", "-few", dest="filterEmptyWindows",
+                        action="store_true", default=True,
+                        help="Enable the 2D Integral Image (SAT) active window filter removing empty off-diagonal windows during training (default: True).")
     parser.add_argument("--noFilterEmptyWindows", "-nfew", dest="filterEmptyWindows",
-                        action="store_false", default=True,
+                        action="store_false",
                         help="Disable the 2D Integral Image (SAT) active window filter that removes empty off-diagonal windows during training.")
     parser.add_argument("--windowSize", "-ws", required=False,
                         type=int, default=64, choices=[64, 128, 256, 512, 768, 1024],
@@ -293,10 +302,16 @@ def parse_arguments(args=None):
                         type=float,
                         default=0.5,
                         help="Beta1 parameter for Adam optimizer.")
-    parser.add_argument("--flipSamples", "-fs", required=False,
-                        action='store_true',
+    parser.add_argument("--flipSamples", "-fs", dest="flipSamples", required=False,
+                        action='store_true', default=False,
                         help="Flip training matrices and chromatin features (data augmentation).")
-    parser.add_argument("--noScaleNorm", "-nsn", required=False,
+    parser.add_argument("--noFlipSamples", "-nfs", dest="flipSamples", required=False,
+                        action='store_false',
+                        help="Disable flip augmentation on training samples (default).")
+    parser.add_argument("--scaleFeatures", "-sftr", dest="noScaleNorm", required=False,
+                        action='store_true', default=True,
+                        help="Scale chromatin features to [0, 1] range (default: enabled).")
+    parser.add_argument("--noScaleNorm", "-nsn", dest="noScaleNorm", required=False,
                         action='store_false',
                         help="Do not scale normalization of chromatin features to 0-1 range.")
     parser.add_argument("--scaleTargetToUnitRange", "-stur", required=False,
@@ -461,6 +476,7 @@ def create_data(pTrainingMatrices,
                 pFlankPadChromosomes="all",
                 pFlankPadMaxBins=None,
                 pFlankPadMinRatio=None,
+                pPadShortChromosomes=True,
                 pFeatureSet="representative",
                 pUsePairFeatures=True,
                 pFilterEmptyWindows=True,
@@ -634,6 +650,7 @@ def create_data(pTrainingMatrices,
         "flankPadChromosomes": pFlankPadChromosomes,
         "flankPadMaxBins": pFlankPadMaxBins,
         "flankPadMinRatio": pFlankPadMinRatio,
+        "padShortChromosomes": bool(pPadShortChromosomes),
         "featureSet": pFeatureSet,
         "usePairFeatures": pUsePairFeatures,
         "filterEmptyWindows": pFilterEmptyWindows,
@@ -1028,6 +1045,15 @@ def main(args=None):
     elif args.logpNorm is True and args.targetNorm == "none":
         args.targetNorm = "p99_log10"
 
+    flankPadChroms = utils.normalizeFlankPadChromosomes(args.flankPadChromosomes)
+    if flankPadChroms is None:
+        if args.flankPadMaxBins is not None or args.flankPadMinRatio is not None:
+            args.flankPadChromosomes = []
+        else:
+            args.flankPadChromosomes = ["all"]
+    else:
+        args.flankPadChromosomes = flankPadChroms
+
     lossCfg = resolve_loss_mode_params(args)
 
     log.info(
@@ -1206,6 +1232,7 @@ def main(args=None):
                 pFlankPadChromosomes=args.flankPadChromosomes,
                 pFlankPadMaxBins=args.flankPadMaxBins,
                 pFlankPadMinRatio=args.flankPadMinRatio,
+                pPadShortChromosomes=args.padShortChromosomes,
                 pFeatureSet=featureSet,
                 pUsePairFeatures=usePairFeatures,
                 pFilterEmptyWindows=args.filterEmptyWindows,
@@ -1238,6 +1265,10 @@ def main(args=None):
                 "flankPadChromosomes": args.flankPadChromosomes,
                 "flankPadMaxBins": args.flankPadMaxBins,
                 "flankPadMinRatio": args.flankPadMinRatio,
+                "padShortChromosomes": bool(args.padShortChromosomes),
+                "minTargetCoverage": float(args.minTargetCoverage),
+                "flipSamples": bool(args.flipSamples),
+                "scaleFeatures": bool(args.noScaleNorm),
                 "filterEmptyWindows": args.filterEmptyWindows,
                 "featureSet": featureSet,
                 "includeIndicators": includeIndicators,

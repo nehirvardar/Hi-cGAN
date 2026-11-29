@@ -500,8 +500,139 @@ class TestFourScenarioBenchmark(unittest.TestCase):
             "USE_PAIR_FEATURES",
             "INCLUDE_INDICATORS",
             "BIN_SIZE",
+            "INPUT_MODE",
+            "WINDOW_MODE",
+            "WINDOW_SIZE",
+            "GRID_STRIDE",
+            "FLANK_PAD_CHROMS",
+            "FLANK_PAD_MAX_BINS",
+            "FLANK_PAD_MIN_RATIO",
+            "PAD_SHORT_CHROMS",
+            "FILTER_EMPTY_WINDOWS",
+            "TARGET_NORM",
+            "BLEND_MODE",
         ):
             self.assertIn(token, nb_src)
+
+    def test_05_extended_config_window_padding_and_modes(self):
+        # 1) utils.normalizeFlankPadChromosomes edge cases
+        self.assertIsNone(utils.normalizeFlankPadChromosomes(None))
+        self.assertEqual(utils.normalizeFlankPadChromosomes("all"), ["all"])
+        self.assertEqual(utils.normalizeFlankPadChromosomes("none"), [])
+        self.assertEqual(utils.normalizeFlankPadChromosomes("off"), [])
+        self.assertEqual(utils.normalizeFlankPadChromosomes(["none"]), [])
+        self.assertEqual(utils.normalizeFlankPadChromosomes("21,22"), ["21", "22"])
+        self.assertEqual(utils.normalizeFlankPadChromosomes(["21", "22"]), ["21", "22"])
+
+        # 2) Dry-run with extended rna-pred windowing, padding, filter, blend & loss overrides
+        dry_rich = hic_benchmark.main([
+            "--dryRun",
+            "--skipMissingData",
+            "--windowMode", "diagonal",
+            "--windowSize", "128",
+            "--gridStride", "32",
+            "--flankPadChromosomes", "none",
+            "--flankPadMinRatio", "0.5",
+            "--noPadShortChromosomes",
+            "--noFilterEmptyWindows",
+            "--blendMode", "uniform",
+            "--lossMode", "balanced",
+            "--foregroundLossWeight", "4.0",
+            "--mixedPrecision",
+        ])
+        self.assertTrue(dry_rich["dry_run"])
+        ps = dry_rich["pipeline_settings"]
+        self.assertEqual(ps["windowMode"], "diagonal")
+        self.assertEqual(ps["windowSize"], 128)
+        self.assertEqual(ps["gridStride"], 32)
+        self.assertEqual(ps["flankPadChromosomes"], [])
+        self.assertAlmostEqual(float(ps["flankPadMinRatio"]), 0.5)
+        self.assertFalse(ps["padShortChromosomes"])
+        self.assertFalse(ps["filterEmptyWindows"])
+        self.assertEqual(ps["blendMode"], "uniform")
+        self.assertEqual(ps["lossMode"], "balanced")
+        self.assertAlmostEqual(float(ps["foregroundLossWeight"]), 4.0)
+        self.assertTrue(ps["mixedPrecision"])
+
+        # 3) random2d dry-run requires NO chromatinDir and disables pair features automatically
+        dry_rand = hic_benchmark.main([
+            "--dryRun",
+            "--scenarios", "human",
+            "--inputMode", "random2d",
+            "--windowSize", "64",
+            "--gridStride", "32",
+            "--speciesDataDir", f"human={self.human_gt}",
+            "--speciesSplitFile", f"human={self.human_split}",
+            "--speciesChromatinDir", "human=/nonexistent_unused_in_random2d",
+        ])
+        self.assertTrue(dry_rand["dry_run"])
+        h_res = dry_rand["species_resources"]["human"]
+        self.assertTrue(h_res["ready"])
+        self.assertEqual(h_res["input_mode"], "random2d")
+        self.assertFalse(h_res["effective_use_pair_features"])
+
+        # 4) E2E mini-run using random2d + diagonal + explicit chroms + flankPadMaxBins + noPadShortChromosomes
+        ext_root = os.path.join(self.tmp_root, "ext_rand_diag")
+        res_ext = hic_benchmark.main([
+            "--outputRoot", ext_root,
+            "--scenarios", "human",
+            "--speciesDataDir", f"human={self.human_gt}",
+            "--speciesSplitFile", f"human={self.human_split}",
+            "--inputMode", "random2d",
+            "--windowMode", "diagonal",
+            "--windowSize", "64",
+            "--gridStride", "32",
+            "--flankPadChromosomes", "none",
+            "--flankPadMaxBins", "250",
+            "--noPadShortChromosomes",
+            "--noFilterEmptyWindows",
+            "--blendMode", "uniform",
+            "--lossMode", "balanced",
+            "--foregroundLossWeight", "4.0",
+            "--bgL1Weight", "0.75",
+            "--trainChroms", "1",
+            "--valChroms", "20",
+            "--testChroms", "21",
+            "--epochs", "1",
+            "--batchSize", "4",
+            "--timesteps", "4",
+            "--sampleSteps", "2",
+            "--dropout", "0.0",
+            "--stages", "all",
+        ])
+        self.assertFalse(res_ext["dry_run"])
+        for sid in ("human_cgan", "human_diffusion"):
+            self.assertEqual(res_ext["manifest"]["scenario_statuses"][sid], "completed")
+            meta_p = os.path.join(ext_root, sid, "train_run", "hicgan_metadata.pkl")
+            pred_p = os.path.join(ext_root, sid, "predict_run", "predictions.pkl")
+            with open(meta_p, "rb") as fh:
+                meta = pickle.load(fh)
+            with open(pred_p, "rb") as fh:
+                pred_vars = pickle.load(fh)
+            self.assertEqual(meta["inputMode"], "random2d")
+            self.assertEqual(meta["windowMode"], "diagonal")
+            self.assertEqual(meta["flankPadChromosomes"], [])
+            self.assertEqual(meta["flankPadMaxBins"], 250)
+            self.assertFalse(meta["padShortChromosomes"])
+            self.assertFalse(meta["filterEmptyWindows"])
+            self.assertEqual(pred_vars["inputMode"], "random2d")
+            self.assertEqual(pred_vars["windowMode"], "diagonal")
+            self.assertFalse(pred_vars["padShortChromosomes"])
+
+        fa_path = os.path.join(ext_root, "comparison_human", "fairness_audit.json")
+        with open(fa_path, "r", encoding="utf-8") as fh:
+            fa = json.load(fh)
+        self.assertTrue(fa["fair_comparison"], msg=f"random2d diagonal fairness failed: {fa}")
+        self.assertEqual(fa["field_checks"]["padShortChromosomes"]["status"], "match")
+
+        df_ext = pd.read_csv(os.path.join(ext_root, "comparison_4way", "benchmark_4way_summary.csv"))
+        for col in ("InputMode", "WindowMode", "WindowSize", "GridStride", "LossMode"):
+            self.assertIn(col, df_ext.columns)
+        h_rows = df_ext[df_ext["Scenario"].isin(["human_cgan", "human_diffusion"])]
+        self.assertTrue((h_rows["InputMode"] == "random2d").all())
+        self.assertTrue((h_rows["WindowMode"] == "diagonal").all())
+        self.assertTrue((h_rows["WindowSize"] == 64).all())
+        self.assertTrue((h_rows["LossMode"] == "balanced").all())
 
 
 if __name__ == "__main__":

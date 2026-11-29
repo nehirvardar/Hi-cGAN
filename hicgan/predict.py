@@ -99,6 +99,12 @@ def parse_arguments(args=None):
                         help="Automatically apply start/end flank padding (+flankingSize at both ends) to any chromosome whose "
                              "unpadded predictable bin ratio (n_bins - 2*flankingSize)/n_bins is below this threshold "
                              "(accepts [0, 1] fraction like 0.5 or percentage like 50).")
+    parser.add_argument("--padShortChromosomes", "-psc", dest="padShortChromosomes", required=False,
+                        action="store_true", default=None,
+                        help="Tail-pad short chromosomes with fewer than windowSize + 2*flankingSize bins (auto-loaded from metadata or True).")
+    parser.add_argument("--noPadShortChromosomes", "-npsc", dest="padShortChromosomes", required=False,
+                        action="store_false",
+                        help="Disable tail zero-padding for short chromosomes during prediction.")
     parser.add_argument("--npzOutputFolder", "-no", required=False,
                         type=str, default=None,
                         help="Directory where predicted per-chromosome chr{X}.npz files and chrom_index.csv will be written (default: <outputFolder>/npz_matrices).")
@@ -181,6 +187,7 @@ def createDataContainer(pChromNameList, pOutputFolder, pChromatinFolder, pBinSiz
                         includedRegions=None, inputMode="random2d", windowMode="diagonal", gridStride=None,
                         chromSizesPath=None, randomSeed=42,
                         flankPadChromosomes=None, flankPadMaxBins=None, flankPadMinRatio=None,
+                        padShortChromosomes=True,
                         featureSet="representative", usePairFeatures=True,
                         includeIndicators=False, excludeFeatures=None):
     
@@ -246,6 +253,7 @@ def createDataContainer(pChromNameList, pOutputFolder, pChromatinFolder, pBinSiz
         "flankPadChromosomes": flankPadChromosomes,
         "flankPadMaxBins": flankPadMaxBins,
         "flankPadMinRatio": flankPadMinRatio,
+        "padShortChromosomes": bool(padShortChromosomes),
         "featureSet": featureSet,
         "usePairFeatures": usePairFeatures,
         "includeIndicators": includeIndicators,
@@ -326,7 +334,7 @@ def createDataContainer(pChromNameList, pOutputFolder, pChromatinFolder, pBinSiz
         windowCoordsList,
     )
 
-def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromosomes, pOutputFolder, pMultiplier, pBinSize, pBatchSize, pWindowSize, pMatrixOutputName, pParameterOutputFile, pSaveMemory=False, pNumberOfBatches=20, pScope=None, pMode="all", pIncludeRegions=None, pTargetValueRange=None, pRebuildProcesses=0, pInputMode=None, pWindowMode="grid", pGridStride=16, pChromSizesPath=None, pSeed=42, pLogTransformTarget=False, pNpzOutputFolder=None, pFlankPadChromosomes=None, pFlankPadMaxBins=None, pFlankPadMinRatio=None, pFeatureSet=None, pUsePairFeatures=None, pDataDir=None, pSplitFile=None, pSplit="test", pBlendMode=None, pRunEval=False, pGtDir=None, pTimesteps=None, pSampleSteps=None, pModelType=None, pIncludeIndicators=None, pExcludeFeatures=None):
+def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromosomes, pOutputFolder, pMultiplier, pBinSize, pBatchSize, pWindowSize, pMatrixOutputName, pParameterOutputFile, pSaveMemory=False, pNumberOfBatches=20, pScope=None, pMode="all", pIncludeRegions=None, pTargetValueRange=None, pRebuildProcesses=0, pInputMode=None, pWindowMode="grid", pGridStride=16, pChromSizesPath=None, pSeed=42, pLogTransformTarget=False, pNpzOutputFolder=None, pFlankPadChromosomes=None, pFlankPadMaxBins=None, pFlankPadMinRatio=None, pPadShortChromosomes=None, pFeatureSet=None, pUsePairFeatures=None, pDataDir=None, pSplitFile=None, pSplit="test", pBlendMode=None, pRunEval=False, pGtDir=None, pTimesteps=None, pSampleSteps=None, pModelType=None, pIncludeIndicators=None, pExcludeFeatures=None):
     trainedmodel = pTrainedModel
     predictionChromosomesFolders = pPredictionChromosomesFolders
     predictionChromosomes = pPredictionChromosomes
@@ -496,18 +504,27 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
     includeIndicators = pIncludeIndicators
     excludeFeatures = pExcludeFeatures
 
+    pFlankPadChromosomes = utils.normalizeFlankPadChromosomes(pFlankPadChromosomes)
+
     # Auto-detect flank padding & feature_pack settings from hicgan_metadata.pkl
+    has_cli_flank = (pFlankPadChromosomes is not None) or (pFlankPadMaxBins is not None) or (pFlankPadMinRatio is not None)
+    has_meta_flank = False
     if isinstance(meta_obj, dict):
-        if pFlankPadChromosomes is None and pFlankPadMaxBins is None and pFlankPadMinRatio is None:
-            pFlankPadChromosomes = meta_obj.get("flankPadChromosomes")
+        has_meta_flank = (
+            ("flankPadChromosomes" in meta_obj)
+            or (meta_obj.get("flankPadMaxBins") is not None)
+            or (meta_obj.get("flankPadMinRatio") is not None)
+        )
+        if not has_cli_flank and has_meta_flank:
+            if "flankPadChromosomes" in meta_obj:
+                pFlankPadChromosomes = utils.normalizeFlankPadChromosomes(meta_obj.get("flankPadChromosomes"))
             pFlankPadMaxBins = meta_obj.get("flankPadMaxBins")
             pFlankPadMinRatio = meta_obj.get("flankPadMinRatio")
-            if any(x is not None for x in (pFlankPadChromosomes, pFlankPadMaxBins, pFlankPadMinRatio)):
-                log.info(
-                    "[PREDICT-FLANK-PAD] Auto-loaded flank padding config from metadata: "
-                    "flankPadChromosomes=%s, flankPadMaxBins=%s, flankPadMinRatio=%s",
-                    str(pFlankPadChromosomes), str(pFlankPadMaxBins), str(pFlankPadMinRatio)
-                )
+            log.info(
+                "[PREDICT-FLANK-PAD] Auto-loaded flank padding config from metadata: "
+                "flankPadChromosomes=%s, flankPadMaxBins=%s, flankPadMinRatio=%s",
+                str(pFlankPadChromosomes), str(pFlankPadMaxBins), str(pFlankPadMinRatio)
+            )
         if featureSet is None and meta_obj.get("featureSet") is not None:
             featureSet = meta_obj.get("featureSet")
         if usePairFeatures is None and meta_obj.get("usePairFeatures") is not None:
@@ -521,6 +538,13 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
         if pSampleSteps is None and meta_obj.get("sampleSteps") is not None:
             pSampleSteps = int(meta_obj.get("sampleSteps"))
 
+    if pPadShortChromosomes is not None:
+        padShortChromosomes = bool(pPadShortChromosomes)
+    elif isinstance(meta_obj, dict) and "padShortChromosomes" in meta_obj:
+        padShortChromosomes = bool(meta_obj["padShortChromosomes"])
+    else:
+        padShortChromosomes = True
+
     rawTargetMode = False
     resolvedTimesteps = int(pTimesteps) if pTimesteps is not None else 1000
     resolvedSampleSteps = int(pSampleSteps) if pSampleSteps is not None else 25
@@ -528,8 +552,10 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
     if isinstance(meta_obj, dict):
         rawTargetMode = bool(meta_obj.get("rawTargetMode", False) or (meta_obj.get("targetNorm") == "none"))
 
-    if pFlankPadChromosomes is None and pFlankPadMaxBins is None and pFlankPadMinRatio is None:
+    if not has_cli_flank and not has_meta_flank:
         pFlankPadChromosomes = ["all"]
+    elif pFlankPadChromosomes is None:
+        pFlankPadChromosomes = []
     if featureSet is None:
         featureSet = "representative"
     if includeIndicators is None:
@@ -644,6 +670,7 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
             flankPadChromosomes=pFlankPadChromosomes,
             flankPadMaxBins=pFlankPadMaxBins,
             flankPadMinRatio=pFlankPadMinRatio,
+            padShortChromosomes=padShortChromosomes,
             featureSet=featureSet,
             usePairFeatures=usePairFeatures,
             includeIndicators=includeIndicators,
@@ -666,6 +693,7 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
                 "gridStride": pGridStride,
                 "inputMode": inputMode,
                 "windowMode": windowMode,
+                "padShortChromosomes": padShortChromosomes,
                 "featureSet": featureSet,
                 "includeIndicators": includeIndicators,
                 "excludeFeatures": excludeFeatures,
@@ -942,6 +970,10 @@ def prediction(pTrainedModel, pPredictionChromosomesFolders, pPredictionChromoso
             "bandStarts": bandStarts if useBand else None,
             "inputMode": inputMode,
             "windowMode": windowMode,
+            "padShortChromosomes": padShortChromosomes,
+            "flankPadChromosomes": pFlankPadChromosomes,
+            "flankPadMaxBins": pFlankPadMaxBins,
+            "flankPadMinRatio": pFlankPadMinRatio,
             "featureSet": featureSet,
             "includeIndicators": includeIndicators,
             "excludeFeatures": excludeFeatures,
@@ -1283,6 +1315,7 @@ def main(args=None):
         pFlankPadChromosomes=args.flankPadChromosomes,
         pFlankPadMaxBins=args.flankPadMaxBins,
         pFlankPadMinRatio=args.flankPadMinRatio,
+        pPadShortChromosomes=args.padShortChromosomes,
         pFeatureSet=args.featureSet,
         pUsePairFeatures=args.usePairFeatures,
         pDataDir=args.dataDir,

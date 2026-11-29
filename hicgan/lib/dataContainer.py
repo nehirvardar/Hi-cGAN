@@ -19,6 +19,7 @@ class DataContainer():
     def __init__(self, chromosome, matrixFilePath, chromatinFolder, binSize=None,
                  inputMode=None, numBins=None, randomSeed=None,
                  flankPadChromosomes="all", flankPadMaxBins=None, flankPadMinRatio=None,
+                 padShortChromosomes: bool = True,
                  featureSet="representative", usePairFeatures=True,
                  filterEmptyWindows=True,
                  includeIndicators=False, excludeFeatures=None):
@@ -70,7 +71,7 @@ class DataContainer():
         self.windowMode = "diagonal"
         self.gridStride = None
         self.gridCoordinates = None
-        self.padShortChromosomes = True
+        self.padShortChromosomes = bool(padShortChromosomes)
         self.logTransformTarget = False
         self.minTargetCoverage = 0.0
         self.excludedRegions = None
@@ -381,7 +382,12 @@ class DataContainer():
                 if isinstance(self.flankPadChromosomes, str)
                 else list(self.flankPadChromosomes)
             )
-            normalized = {str(c).lstrip("chr").lower() for c in chrom_list if c is not None and str(c).strip() != ""}
+            disable_tokens = {"none", "off", "false", "no", "0"}
+            normalized = {
+                str(c).lstrip("chr").lower()
+                for c in chrom_list
+                if c is not None and str(c).strip() != "" and str(c).strip().lower() not in disable_tokens
+            }
             if "all" in normalized or "*" in normalized:
                 reasons.append("flankPadChromosomes='all'")
             elif bare_chrom in normalized:
