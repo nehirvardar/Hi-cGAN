@@ -583,29 +583,57 @@ def plot_training_loss_analysis(df_loss: pd.DataFrame, eval_out_dir: str, run_na
     return fig_path
 
 
-def build_distance_decay_baseline(gt_dense_raw: np.ndarray) -> np.ndarray:
+def build_distance_decay_baseline(gt_dense_raw: np.ndarray, reference_pd: np.ndarray = None) -> np.ndarray:
     """
-    Build a symmetric P(d) distance-decay baseline matrix from ground-truth `gt_dense_raw`.
-    Each cell (i, j) at genomic distance d = |i - j| is assigned the leave-one-out mean
-    interaction value at distance d (or the diagonal mean when diagonal length == 1).
+    Build a symmetric P(d) distance-decay baseline matrix from ground-truth `gt_dense_raw`
+    (or from an out-of-sample training `reference_pd` curve if provided).
+    Each cell (i, j) at genomic distance d = |i - j| is assigned the mean interaction
+    value P(d) at distance d (never leave-one-out, which would induce artificial r = -1.0).
     """
     gt_raw = np.maximum(np.asarray(gt_dense_raw, dtype=np.float64), 0.0)
     n = gt_raw.shape[0]
     base = np.zeros((n, n), dtype=np.float64)
+    ref_arr = None if reference_pd is None else np.asarray(reference_pd, dtype=np.float64).ravel()
     for d in range(n):
-        diag = np.diagonal(gt_raw, offset=d)
-        k = diag.size
-        if k == 0:
-            continue
-        if k > 1:
-            total = float(np.sum(diag))
-            loo_vals = (total - diag) / float(k - 1)
+        if ref_arr is not None and d < ref_arr.size and np.isfinite(ref_arr[d]):
+            mean_val = max(0.0, float(ref_arr[d]))
         else:
-            loo_vals = np.array([float(diag[0])], dtype=np.float64)
+            diag = np.diagonal(gt_raw, offset=d)
+            if diag.size == 0:
+                continue
+            mean_val = float(np.mean(diag))
         idx = np.arange(n - d)
-        base[idx, idx + d] = loo_vals
-        base[idx + d, idx] = loo_vals
+        base[idx, idx + d] = mean_val
+        base[idx + d, idx] = mean_val
     return base
+
+
+def compute_reference_pd_curve(gt_dir: str, chroms: list, bin_size: int = 250000, max_distance_bins: int = None) -> np.ndarray:
+    """Compute an out-of-sample average P(d) distance-decay curve across a list of reference (e.g. training) chromosomes."""
+    from . import utils
+    sum_by_d = {}
+    cnt_by_d = {}
+    for ch in (chroms or []):
+        try:
+            gt_sp, _ = utils.getMatrixFromNpz(gt_dir, ch, pBinSizeInt=bin_size)
+            gt_raw = np.maximum(np.asarray(gt_sp.toarray(), dtype=np.float64), 0.0)
+            n = gt_raw.shape[0]
+            k = n if (max_distance_bins is None or int(max_distance_bins) <= 0) else min(int(max_distance_bins), n)
+            for d in range(k):
+                diag = np.diagonal(gt_raw, offset=d)
+                if diag.size > 0:
+                    sum_by_d[d] = sum_by_d.get(d, 0.0) + float(np.sum(diag))
+                    cnt_by_d[d] = cnt_by_d.get(d, 0) + int(diag.size)
+        except Exception as exc:
+            log.debug("Skipping chr%s while building reference P(d): %s", str(ch), str(exc))
+    if not sum_by_d:
+        return None
+    max_d = max(sum_by_d.keys()) + 1
+    curve = np.zeros(max_d, dtype=np.float64)
+    for d, s_val in sum_by_d.items():
+        c_val = cnt_by_d.get(d, 0)
+        curve[d] = (s_val / float(c_val)) if c_val > 0 else 0.0
+    return curve
 
 
 def _compute_composite_score_100(
@@ -2580,13 +2608,13 @@ def _aggregate_distance_curves(curves_list: list, max_bins: int = 80):
     }
 
 
-def _compute_baseline_summary(gt_dir: str, chroms: list, bin_size: int, max_distance_bins=None):
+def _compute_baseline_summary(gt_dir: str, chroms: list, bin_size: int, max_distance_bins=None, reference_pd=None) -> dict:
     from . import utils
     rows = []
     for ch in chroms:
         gt_sp, _ = utils.getMatrixFromNpz(gt_dir, ch, pBinSizeInt=bin_size)
         gt_dense = np.asarray(gt_sp.toarray(), dtype=np.float64)
-        base_dense = build_distance_decay_baseline(gt_dense)
+        base_dense = build_distance_decay_baseline(gt_dense, reference_pd=reference_pd)
         rows.append(
             evaluate_chromosome_pair(
                 gt_dense,
@@ -2597,9 +2625,39 @@ def _compute_baseline_summary(gt_dir: str, chroms: list, bin_size: int, max_dist
             )
         )
     if not rows:
-        return np.nan, np.nan
+        return {
+            "Pearson_AUC": np.nan,
+            "Spearman_AUC": np.nan,
+            "Band_Pearson_raw": np.nan,
+            "Band_Spearman_raw": np.nan,
+            "MAE_raw": np.nan,
+            "MSE_raw": np.nan,
+            "RMSE_raw": np.nan,
+            "TAD_Pearson": np.nan,
+            "TAD_MSE": np.nan,
+            "SSIM_log1p": np.nan,
+            "PSNR_log1p": np.nan,
+        }
     dfb = pd.DataFrame(rows)
-    return float(dfb["Pearson_AUC"].mean()), float(dfb["Spearman_AUC"].mean())
+
+    def _mean_or_zero(col):
+        vals = pd.to_numeric(dfb[col], errors="coerce").dropna()
+        return float(vals.mean()) if not vals.empty else 0.0
+
+    # A pure P(d) baseline is constant along every diagonal d -> zero intra-diagonal variance -> 0.0 within-distance correlation
+    return {
+        "Pearson_AUC": _mean_or_zero("Pearson_AUC"),
+        "Spearman_AUC": _mean_or_zero("Spearman_AUC"),
+        "Band_Pearson_raw": float(dfb["Pearson_all_raw"].mean()),
+        "Band_Spearman_raw": float(dfb["Spearman_all_raw"].mean()),
+        "MAE_raw": float(dfb["MAE_raw"].mean()),
+        "MSE_raw": float(dfb["MSE_raw"].mean()),
+        "RMSE_raw": float(dfb["RMSE_raw"].mean()),
+        "TAD_Pearson": _mean_or_zero("TAD_Pearson"),
+        "TAD_MSE": float(dfb["TAD_MSE"].mean()),
+        "SSIM_log1p": float(dfb["SSIM_log1p"].mean()),
+        "PSNR_log1p": float(dfb["PSNR_log1p"].mean()),
+    }
 
 
 def compare_four_scenarios(
@@ -2698,18 +2756,32 @@ def compare_four_scenarios(
             "PSNR_log1p_mean": np.nan,
             "Baseline_Pearson_AUC": np.nan,
             "Baseline_Spearman_AUC": np.nan,
+            "Baseline_Band_Pearson_raw": np.nan,
+            "Baseline_Band_Spearman_raw": np.nan,
+            "Baseline_MAE_raw": np.nan,
+            "Baseline_RMSE_raw": np.nan,
+            "Baseline_TAD_MSE": np.nan,
             "Delta_vs_Baseline_Pearson_AUC": np.nan,
+            "Delta_vs_Baseline_Band_Pearson_raw": np.nan,
             "Delta_Diff_minus_cGAN_Pearson_AUC": np.nan,
             "Delta_Diff_minus_cGAN_Spearman_AUC": np.nan,
             "Delta_Diff_minus_cGAN_TAD_Pearson": np.nan,
             "Delta_Diff_minus_cGAN_TAD_MSE": np.nan,
         }
 
-    def _fill_metrics(row, df_metrics, base_pauc, base_sauc, chroms_used, fair_flag, best_ep, min_vloss):
+    def _fill_metrics(row, df_metrics, base_info, chroms_used, fair_flag, best_ep, min_vloss):
         p_m, p_s = _safe_mean_std(df_metrics["Pearson_AUC"])
         s_m, s_s = _safe_mean_std(df_metrics["Spearman_AUC"])
         tp_m, tp_s = _safe_mean_std(df_metrics["TAD_Pearson"])
         tm_m, tm_s = _safe_mean_std(df_metrics["TAD_MSE"])
+        base_pauc = float(base_info.get("Pearson_AUC", np.nan))
+        base_sauc = float(base_info.get("Spearman_AUC", np.nan))
+        base_band_p = float(base_info.get("Band_Pearson_raw", np.nan))
+        base_band_s = float(base_info.get("Band_Spearman_raw", np.nan))
+        base_mae = float(base_info.get("MAE_raw", np.nan))
+        base_rmse = float(base_info.get("RMSE_raw", np.nan))
+        base_tad_mse = float(base_info.get("TAD_MSE", np.nan))
+        band_p_m = float(df_metrics["Pearson_all_raw"].mean())
         row["Status"] = "completed"
         row["N_Test_Chroms"] = int(len(df_metrics))
         row["Chromosomes"] = ",".join(f"chr{c}" for c in chroms_used)
@@ -2722,7 +2794,7 @@ def compare_four_scenarios(
         row["Spearman_AUC_std"] = s_s
         row["DistStrat_Pearson_raw_mean"] = float(df_metrics["DistStrat_Pearson_raw"].mean())
         row["DistStrat_Spearman_raw_mean"] = float(df_metrics["DistStrat_Spearman_raw"].mean())
-        row["Band_Pearson_raw_mean"] = float(df_metrics["Pearson_all_raw"].mean())
+        row["Band_Pearson_raw_mean"] = band_p_m
         row["Band_Spearman_raw_mean"] = float(df_metrics["Spearman_all_raw"].mean())
         row["TAD_Pearson_mean"] = tp_m
         row["TAD_Pearson_std"] = tp_s
@@ -2733,9 +2805,15 @@ def compare_four_scenarios(
         row["RMSE_raw_mean"] = float(df_metrics["RMSE_raw"].mean())
         row["SSIM_log1p_mean"] = float(df_metrics["SSIM_log1p"].mean())
         row["PSNR_log1p_mean"] = float(df_metrics["PSNR_log1p"].mean())
-        row["Baseline_Pearson_AUC"] = float(base_pauc) if np.isfinite(base_pauc) else np.nan
-        row["Baseline_Spearman_AUC"] = float(base_sauc) if np.isfinite(base_sauc) else np.nan
-        row["Delta_vs_Baseline_Pearson_AUC"] = (p_m - float(base_pauc)) if np.isfinite(base_pauc) else np.nan
+        row["Baseline_Pearson_AUC"] = base_pauc if np.isfinite(base_pauc) else np.nan
+        row["Baseline_Spearman_AUC"] = base_sauc if np.isfinite(base_sauc) else np.nan
+        row["Baseline_Band_Pearson_raw"] = base_band_p if np.isfinite(base_band_p) else np.nan
+        row["Baseline_Band_Spearman_raw"] = base_band_s if np.isfinite(base_band_s) else np.nan
+        row["Baseline_MAE_raw"] = base_mae if np.isfinite(base_mae) else np.nan
+        row["Baseline_RMSE_raw"] = base_rmse if np.isfinite(base_rmse) else np.nan
+        row["Baseline_TAD_MSE"] = base_tad_mse if np.isfinite(base_tad_mse) else np.nan
+        row["Delta_vs_Baseline_Pearson_AUC"] = (p_m - base_pauc) if np.isfinite(base_pauc) else np.nan
+        row["Delta_vs_Baseline_Band_Pearson_raw"] = (band_p_m - base_band_p) if np.isfinite(base_band_p) else np.nan
 
     for sp in species_order:
         cid = f"{sp}_cgan"
@@ -2784,7 +2862,7 @@ def compare_four_scenarios(
             within_species[sp] = res_2
             common_chroms = res_2["common_chroms"]
             cmp_ws = res_2["eval_window_size"]
-            base_pauc, base_sauc = _compute_baseline_summary(gt_dir, common_chroms, bin_size, max_distance_bins=cmp_ws)
+            base_info = _compute_baseline_summary(gt_dir, common_chroms, bin_size, max_distance_bins=cmp_ws)
 
             dfl_c, ep_c, vl_c = _best_ep_val(info_c["train_dir"])
             dfl_d, ep_d, vl_d = _best_ep_val(info_d["train_dir"])
@@ -2792,8 +2870,8 @@ def compare_four_scenarios(
             loss_by_scenario[did] = dfl_d
 
             fair_flag = bool(res_2["fairness_audit"]["fair_comparison"])
-            _fill_metrics(row_c, res_2["cgan_df"], base_pauc, base_sauc, common_chroms, fair_flag, ep_c, vl_c)
-            _fill_metrics(row_d, res_2["diff_df"], base_pauc, base_sauc, common_chroms, fair_flag, ep_d, vl_d)
+            _fill_metrics(row_c, res_2["cgan_df"], base_info, common_chroms, fair_flag, ep_c, vl_c)
+            _fill_metrics(row_d, res_2["diff_df"], base_info, common_chroms, fair_flag, ep_d, vl_d)
 
             delta_p = row_d["Pearson_AUC_mean"] - row_c["Pearson_AUC_mean"]
             delta_s = row_d["Spearman_AUC_mean"] - row_c["Spearman_AUC_mean"]
@@ -2845,10 +2923,10 @@ def compare_four_scenarios(
                             dc_list.append(compute_distance_curves(gt_d, pr_d, max_distance_bins=ws_x))
                     if m_rows:
                         df_x = pd.DataFrame(m_rows)
-                        bp, bs = _compute_baseline_summary(gt_dir, chroms_x, bin_size, max_distance_bins=ws_x)
+                        base_info_x = _compute_baseline_summary(gt_dir, chroms_x, bin_size, max_distance_bins=ws_x)
                         dfl_x, ep_x, vl_x = _best_ep_val(info_x["train_dir"])
                         loss_by_scenario[sid] = dfl_x
-                        _fill_metrics(row_x, df_x, bp, bs, chroms_x, False, ep_x, vl_x)
+                        _fill_metrics(row_x, df_x, base_info_x, chroms_x, False, ep_x, vl_x)
                         curve_entry[key_x] = _aggregate_distance_curves(dc_list)
                         curve_entry[f"{key_x}_pauc"] = row_x["Pearson_AUC_mean"]
                         curve_entry[f"{key_x}_sauc"] = row_x["Spearman_AUC_mean"]
@@ -3036,8 +3114,9 @@ def compare_four_scenarios(
     display_cols = [
         "Scenario", "Species", "Model", "BinSize_Tag", "Status", "FeatureSet", "N_Features",
         "N_Test_Chroms", "Fair_Within_Species", "Pearson_AUC_mean", "Spearman_AUC_mean",
-        "DistStrat_Pearson_raw_mean", "TAD_Pearson_mean", "TAD_MSE_mean",
-        "MAE_raw_mean", "SSIM_log1p_mean",
+        "Band_Pearson_raw_mean", "Baseline_Band_Pearson_raw",
+        "TAD_Pearson_mean", "TAD_MSE_mean", "Baseline_TAD_MSE",
+        "MAE_raw_mean", "Baseline_MAE_raw", "SSIM_log1p_mean",
         "Baseline_Pearson_AUC", "Delta_Diff_minus_cGAN_Pearson_AUC",
     ]
     df_disp = df_summary[[c for c in display_cols if c in df_summary.columns]].copy()
@@ -3221,6 +3300,244 @@ def compare_multi_resolution_benchmarks(resolution_results: dict, out_root: str)
             "summary_json": summary_json,
             "metrics_png": metrics_png,
             "report_md": report_md,
+        },
+    }
+
+
+def evaluate_saved_models_vs_baseline(
+    model_dirs: dict,
+    gt_dir: str,
+    eval_out_dir: str,
+    bin_size: int = 250000,
+    chroms=None,
+    window_size: int = None,
+    train_gt_dir: str = None,
+    train_chroms=None,
+    max_heatmap_chroms: int = 4,
+) -> dict:
+    """
+    Evaluate one or more already-trained / already-predicted saved model directories
+    (e.g. {'cGAN': '/content/drive/...', 'Diffusion': '/content/drive/...'}) directly
+    against the corrected P(d) Distance-Decay Baseline on the exact same test chromosome
+    intersection, without any retraining.
+
+    If `train_gt_dir` and `train_chroms` are provided, P(d) is computed out-of-sample
+    from those training chromosomes; otherwise per-chromosome diagonal mean P(d) is used.
+    """
+    from . import utils
+
+    os.makedirs(eval_out_dir, exist_ok=True)
+    resolved = {}
+    for label, path_str in (model_dirs or {}).items():
+        if not path_str or not os.path.exists(path_str):
+            continue
+        try:
+            resolved[label] = _resolve_model_run_artifacts(path_str, chroms=chroms)
+        except FileNotFoundError as exc:
+            log.warning("Skipping saved model '%s' (%s): %s", label, path_str, str(exc))
+
+    if not resolved:
+        raise ValueError("No valid predicted chr*.npz files found in any of the provided model_dirs.")
+
+    chrom_sets = [set(info["chrom_map"].keys()) for info in resolved.values()]
+    common_chroms = sorted(
+        set.intersection(*chrom_sets),
+        key=lambda x: (0, int(x)) if x.isdigit() else (1, x),
+    )
+    if not common_chroms:
+        raise ValueError("No overlapping predicted chromosomes found across the provided saved models.")
+
+    ws_resolved = window_size
+    if ws_resolved is None:
+        for info in resolved.values():
+            cand_ws = info.get("meta", {}).get("windowSize") or _resolve_eval_window_size(info["npz_dir"])
+            if cand_ws:
+                ws_resolved = int(cand_ws)
+                break
+
+    ref_pd = None
+    if train_gt_dir and train_chroms and os.path.exists(train_gt_dir):
+        ref_pd = compute_reference_pd_curve(train_gt_dir, train_chroms, bin_size=bin_size, max_distance_bins=ws_resolved)
+
+    per_model_rows = {lbl: [] for lbl in resolved}
+    baseline_rows = []
+    per_chrom_merged = []
+    heatmap_files = []
+
+    for idx_c, ch in enumerate(common_chroms):
+        gt_sp, _ = utils.getMatrixFromNpz(gt_dir, ch, pBinSizeInt=bin_size)
+        gt_dense = np.asarray(gt_sp.toarray(), dtype=np.float64)
+        base_dense = build_distance_decay_baseline(gt_dense, reference_pd=ref_pd)
+        row_base = evaluate_chromosome_pair(gt_dense, base_dense, chrom=ch, include_baseline=False, max_distance_bins=ws_resolved)
+        # Pure P(d) baseline has zero intra-diagonal variance -> 0.0 within-distance correlation
+        for k_zero in ("Pearson_AUC", "Spearman_AUC", "DistStrat_Pearson_raw", "DistStrat_Spearman_raw", "TAD_Pearson"):
+            if not np.isfinite(row_base.get(k_zero, np.nan)):
+                row_base[k_zero] = 0.0
+        baseline_rows.append(row_base)
+
+        merged = {
+            "Chromosome": f"chr{ch}",
+            "Baseline_Band_Pearson_raw": float(row_base["Pearson_all_raw"]),
+            "Baseline_Band_Spearman_raw": float(row_base["Spearman_all_raw"]),
+            "Baseline_MAE_raw": float(row_base["MAE_raw"]),
+            "Baseline_RMSE_raw": float(row_base["RMSE_raw"]),
+            "Baseline_TAD_MSE": float(row_base["TAD_MSE"]),
+            "Baseline_SSIM_log1p": float(row_base["SSIM_log1p"]),
+        }
+
+        mats_for_plot = [("Ground Truth (log1p)", np.log1p(np.maximum(gt_dense, 0.0))),
+                         (f"Baseline P(d)\nBand r={row_base['Pearson_all_raw']:.3f}, MAE={row_base['MAE_raw']:.3f}",
+                          np.log1p(np.maximum(base_dense, 0.0)))]
+
+        for lbl, info in resolved.items():
+            pr_sp = sparse.load_npz(info["chrom_map"][ch])
+            pr_dense = np.asarray(pr_sp.toarray(), dtype=np.float64)
+            if pr_dense.shape != gt_dense.shape:
+                raise ValueError(f"Shape mismatch on chr{ch} for {lbl}: GT={gt_dense.shape} vs Pred={pr_dense.shape}")
+            rm = evaluate_chromosome_pair(gt_dense, pr_dense, chrom=ch, include_baseline=False, max_distance_bins=ws_resolved)
+            per_model_rows[lbl].append(rm)
+            merged[f"{lbl}_Pearson_AUC"] = float(rm["Pearson_AUC"])
+            merged[f"{lbl}_Spearman_AUC"] = float(rm["Spearman_AUC"])
+            merged[f"{lbl}_Band_Pearson_raw"] = float(rm["Pearson_all_raw"])
+            merged[f"{lbl}_Band_Spearman_raw"] = float(rm["Spearman_all_raw"])
+            merged[f"{lbl}_TAD_Pearson"] = float(rm["TAD_Pearson"])
+            merged[f"{lbl}_TAD_MSE"] = float(rm["TAD_MSE"])
+            merged[f"{lbl}_MAE_raw"] = float(rm["MAE_raw"])
+            merged[f"{lbl}_RMSE_raw"] = float(rm["RMSE_raw"])
+            merged[f"{lbl}_Delta_Band_r_vs_Base"] = float(rm["Pearson_all_raw"] - row_base["Pearson_all_raw"])
+            mats_for_plot.append(
+                (f"{lbl}\nAUC_P={rm['Pearson_AUC']:.3f}, Band r={rm['Pearson_all_raw']:.3f}",
+                 np.log1p(np.maximum(pr_dense, 0.0)))
+            )
+
+        per_chrom_merged.append(merged)
+
+        if idx_c < max_heatmap_chroms:
+            fig_h = None
+            try:
+                n_pan = len(mats_for_plot)
+                fig_h, axes_h = plt.subplots(1, n_pan, figsize=(4.8 * n_pan, 4.4))
+                gt_log = mats_for_plot[0][1]
+                vmax = float(np.percentile(gt_log[gt_log > 0], 99.5)) if np.any(gt_log > 0) else 1.0
+                vmax = max(vmax, 1e-3)
+                for ax, (ttl, mat) in zip(np.atleast_1d(axes_h), mats_for_plot):
+                    im = ax.imshow(mat, cmap="YlOrRd", vmin=0.0, vmax=vmax, origin="upper", interpolation="nearest")
+                    ax.set_title(ttl, fontsize=9.5, fontweight="bold")
+                    ax.set_xlabel("Bin")
+                    ax.set_ylabel("Bin")
+                    plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+                fig_h.suptitle(f"Saved Models vs Baseline P(d) — chr{ch} ({bin_size // 1000} kb)", fontsize=12, fontweight="bold")
+                plt.tight_layout()
+                hm_p = os.path.join(eval_out_dir, f"baseline_comparison_heatmaps_chr{ch}.png")
+                fig_h.savefig(hm_p, dpi=220, bbox_inches="tight")
+                heatmap_files.append(hm_p)
+            except Exception as exc:
+                log.warning("Could not save baseline heatmap for chr%s: %s", ch, str(exc))
+            finally:
+                if fig_h is not None:
+                    plt.close(fig_h)
+
+    df_base = pd.DataFrame(baseline_rows)
+    base_band_r = float(df_base["Pearson_all_raw"].mean())
+    base_mae = float(df_base["MAE_raw"].mean())
+    chrom_label = ",".join(f"chr{c}" for c in common_chroms)
+
+    def _summarize(name, dff):
+        def _nz_mean(col):
+            v = pd.to_numeric(dff[col], errors="coerce").dropna()
+            return float(v.mean()) if not v.empty else 0.0
+        band_r = float(dff["Pearson_all_raw"].mean())
+        mae_v = float(dff["MAE_raw"].mean())
+        return {
+            "Model": name,
+            "Kromozomlar": chrom_label,
+            "Pearson AUC (main)": _nz_mean("Pearson_AUC"),
+            "Spearman AUC (main)": _nz_mean("Spearman_AUC"),
+            "Katmanlı Pearson r(d)": _nz_mean("DistStrat_Pearson_raw"),
+            "Katmanlı Spearman ρ(d)": _nz_mean("DistStrat_Spearman_raw"),
+            "Band Pearson r (raw)": band_r,
+            "Band Spearman ρ (raw)": float(dff["Spearman_all_raw"].mean()),
+            "TAD Pearson r": _nz_mean("TAD_Pearson"),
+            "TAD MSE": float(dff["TAD_MSE"].mean()),
+            "MAE (raw)": mae_v,
+            "MSE (raw)": float(dff["MSE_raw"].mean()),
+            "RMSE (raw)": float(dff["RMSE_raw"].mean()),
+            "SSIM (log1p)": float(dff["SSIM_log1p"].mean()),
+            "PSNR (log1p)": float(dff["PSNR_log1p"].mean()),
+            "Δ Band r vs P(d)": band_r - base_band_r,
+            "Δ MAE vs P(d)": mae_v - base_mae,
+        }
+
+    lb_rows = [_summarize(lbl, pd.DataFrame(rows)) for lbl, rows in per_model_rows.items()]
+    base_label = "Baseline: P(d) (Train Out-of-Sample)" if ref_pd is not None else "Baseline: P(d) Mesafe Ortalaması"
+    lb_rows.append(_summarize(base_label, df_base))
+
+    df_lb = pd.DataFrame(lb_rows)
+    df_per_chrom = pd.DataFrame(per_chrom_merged)
+    lb_csv = os.path.join(eval_out_dir, "baseline_comparison_leaderboard.csv")
+    pc_csv = os.path.join(eval_out_dir, "baseline_comparison_per_chromosome.csv")
+    df_lb.to_csv(lb_csv, index=False)
+    df_per_chrom.to_csv(pc_csv, index=False)
+
+    # Bar chart comparing all models + Baseline P(d)
+    bar_png = None
+    fig_b = None
+    try:
+        fig_b, (ax_c, ax_e) = plt.subplots(1, 2, figsize=(15.5, 5.4))
+        corr_metrics = [
+            "Pearson AUC (main)",
+            "Spearman AUC (main)",
+            "Band Pearson r (raw)",
+            "Band Spearman ρ (raw)",
+            "TAD Pearson r",
+            "SSIM (log1p)",
+        ]
+        err_metrics = ["MAE (raw)", "RMSE (raw)", "TAD MSE"]
+        n_m = len(df_lb)
+        w = min(0.24, 0.76 / max(n_m, 1))
+        x_c = np.arange(len(corr_metrics))
+        x_e = np.arange(len(err_metrics))
+        palette = ["#ff7f0e", "#1f77b4", "#2ca02c", "#9467bd", "#7f7f7f"]
+        for i, (_, r) in enumerate(df_lb.iterrows()):
+            col = "#7f7f7f" if str(r["Model"]).startswith("Baseline") else palette[i % (len(palette) - 1)]
+            off = (i - (n_m - 1) / 2.0) * w
+            ax_c.bar(x_c + off, [float(r[k]) for k in corr_metrics], width=w, color=col, alpha=0.88, label=r["Model"])
+            ax_e.bar(x_e + off, [float(r[k]) for k in err_metrics], width=w, color=col, alpha=0.88, label=r["Model"])
+        ax_c.set_xticks(x_c)
+        ax_c.set_xticklabels(corr_metrics, rotation=18, ha="right", fontsize=9)
+        ax_c.set_ylabel("Skor")
+        ax_c.set_title("Korelasyon, TAD ve SSIM (Yüksek = İyi)", fontsize=11, fontweight="bold")
+        ax_c.axhline(0.0, color="#333333", lw=0.8)
+        ax_c.grid(True, axis="y", alpha=0.3)
+        ax_c.legend(fontsize=8.5)
+
+        ax_e.set_xticks(x_e)
+        ax_e.set_xticklabels(err_metrics, fontsize=9.5)
+        ax_e.set_ylabel("Hata (raw)")
+        ax_e.set_title("Hata Metrikleri (Düşük = İyi)", fontsize=11, fontweight="bold")
+        ax_e.grid(True, axis="y", alpha=0.3)
+        ax_e.legend(fontsize=8.5)
+
+        fig_b.suptitle("Kayıtlı Modeller vs P(d) Mesafe Ortalaması Baseline Kıyaslaması", fontsize=12.5, fontweight="bold")
+        plt.tight_layout()
+        bar_png = os.path.join(eval_out_dir, "baseline_comparison_bars.png")
+        fig_b.savefig(bar_png, dpi=220, bbox_inches="tight")
+    except Exception as exc:
+        log.warning("Could not generate baseline_comparison_bars.png: %s", str(exc))
+    finally:
+        if fig_b is not None:
+            plt.close(fig_b)
+
+    return {
+        "leaderboard": df_lb,
+        "per_chromosome": df_per_chrom,
+        "evaluated_chromosomes": [f"chr{c}" for c in common_chroms],
+        "window_size": ws_resolved,
+        "files": {
+            "leaderboard_csv": lb_csv,
+            "per_chromosome_csv": pc_csv,
+            "bars_png": bar_png,
+            "heatmap_pngs": heatmap_files,
         },
     }
 
