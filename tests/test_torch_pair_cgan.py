@@ -157,7 +157,8 @@ class TestPairCGANStatic(unittest.TestCase):
         self.assertIn("hicgan.torch_pair_cgan_runner", joined)
         self.assertIn("subprocess.Popen", joined)
         self.assertIn("YlOrRd", joined)
-        self.assertIn('FEATURE_SET = "core_shared"', joined)
+        self.assertIn('FEATURE_SET = "pruned_core_6"', joined)
+        self.assertIn('REUSE_PRIOR_DIR = ""', joined)
         for m in EXPECTED_15_METRICS:
             self.assertIn(m, joined)
 
@@ -194,6 +195,17 @@ class TestPairCGANRunnerWithoutTorch(unittest.TestCase):
         self.assertEqual(res["oofFolds"], 4)
         self.assertEqual(res["selectedFeatureCount"], 12)
         self.assertTrue(res["hasPairFeatures"])
+
+        res_p6 = tpcr.main([
+            "--dryRun",
+            "--dataDir", data_dir,
+            "--featurePackDir", fp_dir,
+            "--splitFile", split_file,
+            "--featureSet", "pruned_core_6",
+        ])
+        self.assertTrue(res_p6["dry_run"])
+        self.assertEqual(res_p6["selectedFeatureCount"], 6)
+        self.assertTrue(res_p6["hasPairFeatures"])
 
 
 @unittest.skipUnless(HAS_SCIPY and HAS_TORCH, "PyTorch + numpy/scipy required")
